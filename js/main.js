@@ -200,7 +200,7 @@ function applyPresetZone(key) {
   const preset = state.survey?.presets?.[key];
   if (!preset) return;
   state.polygon = preset.polygon.map((p) => ({ ...p }));
-  state.sectionLine = preset.section.map((p) => ({ ...p }));
+  state.sectionLine = null;
   if (preset.mode === "road") {
     state.datum.mode = "road";
     state.datum.roadOffset = preset.roadOffset ?? 0.30;
@@ -242,10 +242,7 @@ function loadSurveyIntoApp(survey) {
       { x: dem.bounds.minX + w * 0.75, y: dem.bounds.minY + h * 0.75 },
       { x: dem.bounds.minX + w * 0.25, y: dem.bounds.minY + h * 0.75 }
     ];
-    state.sectionLine = [
-      { x: dem.bounds.minX + w * 0.15, y: dem.bounds.minY + h * 0.5 },
-      { x: dem.bounds.minX + w * 0.85, y: dem.bounds.minY + h * 0.5 }
-    ];
+    state.sectionLine = null;
     viewport.setPolygon(state.polygon);
     viewport.setSectionLine(state.sectionLine);
     syncDatumUI();
@@ -260,7 +257,12 @@ function bindUI() {
 
   el("btnClearPolygon").addEventListener("click", () => {
     state.polygon = [];
+    state.sectionLine = null;
     viewport.setPolygon([]);
+    viewport.setSectionLine(null);
+    el("sectionDrawer").classList.add("collapsed");
+    el("btnToggleSection").textContent = "Expand";
+    el("sectionMeta").textContent = "";
     recalculateAll();
   });
 
