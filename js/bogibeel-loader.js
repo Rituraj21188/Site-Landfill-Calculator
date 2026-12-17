@@ -1,22 +1,17 @@
 import { sampleDEM } from "./volume-engine.js";
+import { latLonToUTM } from "./cad-kml-loader.js";
 
 /**
- * Loads the converted Bogibeel Drone Survey dataset (EPSG:32646 UTM 46N)
- * from ./data/ for instant GitHub Pages & local rendering.
+ * Loads the converted Bogibeel Drone Survey dataset (EPSG:32646 UTM 46N + EPSG:4326 WGS84)
+ * from ./data/ for MapLibre Hybrid Satellite + exact metric volume calculations.
  */
 export async function loadBogibeelSurvey() {
-  const [metaRes, dtmRes, boundaryRes, roadRes, contoursRes, orthoImg] = await Promise.all([
+  const [metaRes, dtmRes, boundaryRes, roadRes, contoursRes] = await Promise.all([
     fetch("./data/bogibeel_meta.json"),
     fetch("./data/bogibeel_dtm.bin"),
-    fetch("./data/bogibeel_boundary.geojson"),
-    fetch("./data/bogibeel_road.geojson"),
-    fetch("./data/bogibeel_contours.geojson"),
-    new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error("Failed to load bogibeel_ortho.webp"));
-      img.src = "./data/bogibeel_ortho.webp";
-    })
+    fetch("./data/bogibeel_boundary_4326.geojson"),
+    fetch("./data/bogibeel_road_4326.geojson"),
+    fetch("./data/bogibeel_contours_4326.geojson")
   ]);
 
   if (!metaRes.ok || !dtmRes.ok) {
@@ -26,6 +21,7 @@ export async function loadBogibeelSurvey() {
   const meta = await metaRes.json();
   const dtmBuf = await dtmRes.arrayBuffer();
   const data = new Float32Array(dtmBuf);
+  const utmZone = meta.utmZone || 46;
 
   const dem = {
     width: meta.width,
@@ -38,39 +34,48 @@ export async function loadBogibeelSurvey() {
     maxZ: meta.maxZ,
     meanZ: meta.meanZ,
     noData: null,
-    utmZone: meta.utmZone || 46
+    utmZone
   };
 
-  // Parse Boundary.geojson (MultiPolygon / Polygon)
+  // Parse Boundary (WGS84 -> UTM meters)
   let boundaryPoly = [];
+  let boundaryGeoJSON = null;
   if (boundaryRes.ok) {
-    const bj = await boundaryRes.json();
-    const feat = bj.features?.[0];
-    if (feat?.geometry?.type === "MultiPolygon") {
-      const ring = feat.geometry.coordinates[0][0];
-      boundaryPoly = ring.slice(0, -1).map((c) => ({ x: c[0], y: c[1] }));
-    } else if (feat?.geometry?.type === "Polygon") {
-      const ring = feat.geometry.coordinates[0];
-      boundaryPoly = ring.slice(0, -1).map((c) => ({ x: c[0], y: c[1] }));
+    boundaryGeoJSON = await boundaryRes.json();
+    const feat = boundaryGeoJSON.features?.[0];
+    const ring = feat?.geometry?.type === "MultiPolygon"
+      ? feat.geometry.coordinates[0][0]
+      : feat?.geometry?.type === "Polygon"
+      ? feat.geometry.coordinates[0]
+      : null;
+    if (ring) {
+      boundaryPoly = ring.slice(0, -1).map(([lon, lat]) => {
+        const u = latLonToUTM(lat, lon, utmZone);
+        return { x: u.easting, y: u.northing };
+      });
     }
   }
 
-  // Parse Road.geojson (2 MultiLineString/LineString features) & sample DTM RL
+  // Parse Road (WGS84 -> UTM meters + sample DTM RL)
   const roadSegments = [];
   const roadLine = [];
+  let roadGeoJSON = null;
   if (roadRes.ok) {
-    const rj = await roadRes.json();
-    for (const feat of rj.features || []) {
+    roadGeoJSON = await roadRes.json();
+    for (const feat of roadGeoJSON.features || []) {
       const g = feat.geometry;
       if (!g) continue;
       const parts = g.type === "MultiLineString" ? g.coordinates : g.type === "LineString" ? [g.coordinates] : [];
       for (const part of parts) {
         const seg = [];
-        for (const c of part) {
-          const z = sampleDEM(dem, c[0], c[1]);
+        for (const [lon, lat] of part) {
+          const u = latLonToUTM(lat, lon, utmZone);
+          const z = sampleDEM(dem, u.easting, u.northing);
           const pt = {
-            x: c[0],
-            y: c[1],
+            x: u.easting,
+            y: u.northing,
+            lon,
+            lat,
             rl: z !== null ? Math.round(z * 100) / 100 : 100.0
           };
           seg.push(pt);
@@ -81,42 +86,11 @@ export async function loadBogibeelSurvey() {
     }
   }
 
-  // Parse simplified Contour.geojson
-  let customContours = null;
-  if (contoursRes.ok) {
-    const cj = await contoursRes.json();
-    const byLevel = new Map();
-    for (const feat of cj.features || []) {
-      const elev = Math.round(Number(feat.properties?.ELEV ?? 0) * 1000) / 1000;
-      if (!byLevel.has(elev)) {
-        byLevel.set(elev, {
-          level: elev,
-          isMajor: Math.abs(elev % 5) < 1e-4 || Math.abs(elev % 2) < 1e-4,
-          segments: []
-        });
-      }
-      const segs = byLevel.get(elev).segments;
-      const g = feat.geometry;
-      if (g?.type === "LineString") {
-        const coords = g.coordinates;
-        for (let i = 0; i < coords.length - 1; i++) {
-          segs.push(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
-        }
-      } else if (g?.type === "MultiLineString") {
-        for (const line of g.coordinates) {
-          for (let i = 0; i < line.length - 1; i++) {
-            segs.push(line[i][0], line[i][1], line[i + 1][0], line[i + 1][1]);
-          }
-        }
-      }
-    }
-    customContours = Array.from(byLevel.values()).sort((a, b) => a.level - b.level);
-  }
+  const contoursGeoJSON = contoursRes.ok ? await contoursRes.json() : null;
 
-  // Build Bogibeel presets
   const presets = {
     plotA: {
-      name: "Bogibeel Full Site Boundary (Road +0.30m)",
+      name: "Full Site Boundary (Road +0.30m)",
       mode: "road",
       roadOffset: 0.30,
       followRoadProfile: true,
@@ -127,7 +101,7 @@ export async function loadBogibeelSurvey() {
       ]
     },
     plotB: {
-      name: "Bogibeel North Zone (Target RL 100.00m)",
+      name: "North Basin (Target RL 100.00m)",
       mode: "contour",
       targetRL: 100.00,
       polygon: [
@@ -142,7 +116,7 @@ export async function loadBogibeelSurvey() {
       ]
     },
     plotC: {
-      name: "Bogibeel South Road-Front Zone (Flush w/ Road)",
+      name: "South Road-Front (Flush w/ Road)",
       mode: "road",
       roadOffset: 0.00,
       followRoadProfile: true,
@@ -160,18 +134,24 @@ export async function loadBogibeelSurvey() {
   };
 
   return {
-    name: "Bogibeel Site Survey (UTM 46N • EPSG:32646)",
-    isDemo: false,
+    name: "Bogibeel Site Survey",
     isBogibeel: true,
-    coordUnit: "m",
+    utmZone,
     dem,
     ortho: {
-      image: orthoImg,
-      bounds: meta.bounds
+      tilesUrl: "./data/ortho_tiles/{z}/{x}/{y}.webp",
+      tileBounds: [94.688102, 27.453198, 94.699585, 27.463246],
+      minzoom: 15,
+      maxzoom: 20,
+      bounds: meta.bounds,
+      wgs84Corners: meta.wgs84Corners,
+      wgs84Center: meta.wgs84Center
     },
     roadLine,
     roadSegments,
-    customContours,
+    roadGeoJSON,
+    boundaryGeoJSON,
+    contoursGeoJSON,
     presets
   };
 }

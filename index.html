@@ -3,454 +3,217 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TerraFill — Drone DEM &amp; Landfilling Volume Calculator</title>
-  <link rel="stylesheet" href="css/styles.css" />
-  <!-- Optional GeoTIFF parser for uploading user's own GeoTIFF DEM / Ortho -->
+  <title>TerraFill — Drone Landfilling Volume Calculator</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js" defer></script>
+  <link rel="stylesheet" href="css/styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top Header -->
+    <!-- Slim Top Header -->
     <header class="topbar">
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M3 17l6-6 4 4 8-8" />
             <path d="M3 21h18" />
-            <path d="M14 7h7v7" />
           </svg>
         </div>
         <div>
-          <div class="brand-title">TerraFill <span class="badge">BOGIBEEL • UTM 46N</span></div>
+          <div class="brand-title">TerraFill <span class="badge">BOGIBEEL</span></div>
           <div class="brand-sub" id="siteMetaLabel">Loading Bogibeel Drone Survey…</div>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div class="preset-group">
-          <label for="presetZoneSelect" class="sr-only">Demo Preset Zone</label>
-          <select id="presetZoneSelect" class="select-input" title="Load a preset survey area">
-            <option value="">Preset Areas…</option>
-            <option value="plotA">Bogibeel Full Boundary (Road +0.30m)</option>
-            <option value="plotB">North Zone (Target RL 100.00m)</option>
-            <option value="plotC">South Road-Front Zone (Flush Road)</option>
-            <option value="__demo__">Switch to Synthetic Demo Site</option>
-          </select>
-        </div>
+        <select id="presetZoneSelect" class="select-input" title="Switch area">
+          <option value="plotA">Full Site Boundary</option>
+          <option value="plotB">North Zone (RL 100m)</option>
+          <option value="plotC">South Road-Front</option>
+        </select>
 
-        <button id="btnOpenUpload" class="btn btn-secondary" title="Load your own Drone GeoTIFF DEM, Orthomosaic, or GeoJSON Contours">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          Load Survey Data
-        </button>
-
-        <button id="btnToggle3D" class="btn btn-secondary" title="Open interactive 3D Terrain & Fill Prism View">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-          3D Fill View
-        </button>
-
-        <div class="export-dropdown">
-          <button id="btnExportReport" class="btn btn-primary" title="Print or Save PDF Engineering Report">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-            PDF Report
-          </button>
-          <button id="btnExportCSV" class="btn btn-secondary" title="Download Excel-compatible CSV measurements">CSV</button>
-          <button id="btnExportGeoJSON" class="btn btn-secondary" title="Download marked area polygon as GeoJSON">GeoJSON</button>
-        </div>
+        <button id="btnOpenUpload" class="btn btn-secondary">Upload Files</button>
+        <button id="btnToggle3D" class="btn btn-secondary">3D View</button>
+        <button id="btnExportReport" class="btn btn-primary">PDF Report</button>
+        <button id="btnExportCSV" class="btn btn-secondary">CSV</button>
       </div>
     </header>
 
-    <!-- Main Workspace -->
+    <!-- Main 2-Column Workspace: Full-Bleed Map + Focused Results Sidebar -->
     <main class="workspace">
-      <!-- Left Panel: Layers & Survey Tools -->
-      <aside class="panel panel-left">
-        <section class="panel-section">
-          <h2 class="section-title">Drawing &amp; Survey Tools</h2>
-          <div class="tool-grid" id="toolGrid">
-            <button class="tool-btn active" data-tool="inspect" title="Pan map (drag) & inspect RL / Cut-Fill at cursor">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg>
-              <span>Inspect / Pan</span>
-            </button>
-            <button class="tool-btn" data-tool="polygon" title="Click points to mark custom fill boundary polygon (double-click to finish)">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 22 8.5 18 21 6 21 2 8.5 12 2"/></svg>
-              <span>Mark Polygon</span>
-            </button>
-            <button class="tool-btn" data-tool="rect" title="Click and drag a rectangular fill area">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="1"/></svg>
-              <span>Mark Box</span>
-            </button>
-            <button class="tool-btn" data-tool="pickRoad" title="Click on the road to sample Road RL (or 2 points for sloped road grade)">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19L8 5"/><path d="M20 19L16 5"/><path d="M12 19v-3"/><path d="M12 12V9"/><path d="M12 6V5"/></svg>
-              <span>Pick Road RL</span>
-            </button>
-            <button class="tool-btn" data-tool="pickContour" title="Click any contour or ground point to set Target RL">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="5"/></svg>
-              <span>Pick Contour RL</span>
-            </button>
-            <button class="tool-btn" data-tool="section" title="Draw a line across the site to view Ground vs Fill Cross-Section">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="18" x2="21" y2="6"/><circle cx="3" cy="18" r="2"/><circle cx="21" cy="6" r="2"/></svg>
-              <span>Cross-Section</span>
-            </button>
-            <button class="tool-btn" data-tool="measure" title="Measure distance, bearing &amp; slope %">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h20"/><path d="M6 12v-3"/><path d="M10 12v-2"/><path d="M14 12v-3"/><path d="M18 12v-2"/></svg>
-              <span>Measure Dist</span>
-            </button>
-            <button class="tool-btn" data-tool="moveCad" title="Drag &amp; position loaded AutoCAD drawing directly over your survey">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></svg>
-              <span>Move CAD</span>
-            </button>
-            <button class="tool-btn tool-danger" id="btnClearPolygon" title="Clear marked area &amp; start fresh">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
-              <span>Clear Area</span>
-            </button>
-          </div>
-          <div id="toolHint" class="tool-hint">
-            Drag to pan, scroll to zoom. Hover anywhere to read Ground RL &amp; Fill Depth.
-          </div>
-        </section>
-
-        <section class="panel-section">
-          <h2 class="section-title">Survey Map Layers</h2>
-
-          <div class="layer-item">
-            <div class="layer-row">
-              <label class="checkbox-label">
-                <input type="checkbox" id="chkOrtho" checked />
-                <span>Drone Orthomosaic</span>
-              </label>
-              <span class="layer-val" id="valOrthoOpacity">100%</span>
-            </div>
-            <input type="range" id="rngOrthoOpacity" min="0" max="100" value="100" class="slider" />
-          </div>
-
-          <div class="layer-item">
-            <div class="layer-row">
-              <label class="checkbox-label">
-                <input type="checkbox" id="chkDem" />
-                <span>DEM Elevation + Hillshade</span>
-              </label>
-              <span class="layer-val" id="valDemOpacity">70%</span>
-            </div>
-            <input type="range" id="rngDemOpacity" min="0" max="100" value="70" class="slider" />
-          </div>
-
-          <div class="layer-item">
-            <div class="layer-row">
-              <label class="checkbox-label">
-                <input type="checkbox" id="chkContours" checked />
-                <span>Elevation Contours</span>
-              </label>
-              <select id="selContourInterval" class="select-mini" title="Contour interval">
-                <option value="0.25">0.25 m</option>
-                <option value="0.5">0.50 m</option>
-                <option value="1" selected>1.00 m</option>
-                <option value="2">2.00 m</option>
-              </select>
-            </div>
-            <div class="layer-subrow">
-              <label class="checkbox-label small">
-                <input type="checkbox" id="chkContourLabels" checked />
-                <span>Show RL Labels</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="layer-item">
-            <div class="layer-row">
-              <label class="checkbox-label">
-                <input type="checkbox" id="chkRoad" checked />
-                <span>Road Alignment &amp; RL</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="layer-item">
-            <div class="layer-row">
-              <label class="checkbox-label">
-                <input type="checkbox" id="chkHeatmap" checked />
-                <span>Cut / Fill Depth Heatmap</span>
-              </label>
-              <span class="layer-val" id="valHeatmapOpacity">65%</span>
-            </div>
-            <input type="range" id="rngHeatmapOpacity" min="0" max="100" value="65" class="slider" />
-          </div>
-        </section>
-
-        <section class="panel-section">
-          <h2 class="section-title">AutoCAD &amp; KML Overlay</h2>
-
-          <div class="overlay-btn-row">
-            <label class="btn btn-small btn-secondary file-btn" title="Upload AutoCAD .DXF (ASCII), .SVG, or .PNG site drawing">
-              + Upload CAD (.dxf/.svg)
-              <input type="file" id="quickCadFile" accept=".dxf,.svg,.png,.jpg" hidden />
-            </label>
-            <button id="btnSampleCad" class="btn btn-small btn-secondary" title="Load a sample AutoCAD layout over the demo site">Sample CAD</button>
-          </div>
-
-          <div id="cadControlsBox" class="cad-box hidden">
-            <div class="layer-row">
-              <label class="checkbox-label small">
-                <input type="checkbox" id="chkCadVisible" checked />
-                <span id="lblCadName">CAD Overlay</span>
-              </label>
-              <button id="btnRemoveCad" class="btn-link-danger" title="Remove CAD overlay">Remove</button>
-            </div>
-            <div class="control-grid-2" style="margin-top:6px">
-              <div class="control-row">
-                <label for="selCadScale">CAD Unit / Scale</label>
-                <select id="selCadScale" class="select-mini full">
-                  <option value="1">1.0 (Meters)</option>
-                  <option value="0.001">0.001 (mm → m)</option>
-                  <option value="0.01">0.01 (cm → m)</option>
-                  <option value="0.3048">0.3048 (ft → m)</option>
-                </select>
-              </div>
-              <div class="control-row">
-                <label for="inpCadRot">Rotate (°)</label>
-                <input type="number" id="inpCadRot" value="0" step="1" class="num-input mini-h full" />
-              </div>
-            </div>
-            <div class="control-grid-2">
-              <div class="control-row">
-                <label for="inpCadOffX">Shift X (m)</label>
-                <input type="number" id="inpCadOffX" value="0" step="1" class="num-input mini-h full" />
-              </div>
-              <div class="control-row">
-                <label for="inpCadOffY">Shift Y (m)</label>
-                <input type="number" id="inpCadOffY" value="0" step="1" class="num-input mini-h full" />
-              </div>
-            </div>
-            <div class="overlay-btn-row" style="margin-top:4px">
-              <button id="btnCenterCad" class="btn btn-small btn-secondary">Center on Site</button>
-              <button id="btnCadToFillArea" class="btn btn-small btn-primary hidden">Use CAD Poly as Fill</button>
-            </div>
-            <div id="cadPolySelectWrap" class="hidden" style="margin-top:6px">
-              <label class="muted-small" for="selCadPolygon">Select CAD Closed Polyline:</label>
-              <select id="selCadPolygon" class="select-mini full" style="margin-top:3px"></select>
-            </div>
-          </div>
-
-          <div class="overlay-btn-row" style="margin-top:8px">
-            <label class="btn btn-small btn-secondary file-btn" title="Upload Google Earth .KML area survey boundary">
-              + Upload .KML Area
-              <input type="file" id="quickKmlFile" accept=".kml" hidden />
-            </label>
-            <button id="btnSampleKml" class="btn btn-small btn-secondary" title="Load a sample .KML boundary survey">Sample KML</button>
-          </div>
-
-          <div id="kmlZonesBox" class="cad-box hidden">
-            <div class="layer-row">
-              <label class="checkbox-label small">
-                <input type="checkbox" id="chkKmlVisible" checked />
-                <span>Show KML Boundaries</span>
-              </label>
-              <button id="btnRemoveKml" class="btn-link-danger">Clear</button>
-            </div>
-            <div id="kmlPolygonsList" class="kml-list"></div>
-          </div>
-        </section>
-
-        <section class="panel-section">
-          <h2 class="section-title">Cut / Fill Legend</h2>
-          <div class="legend-bar cutfill-ramp"></div>
-          <div class="legend-labels">
-            <span>Cut (&gt; +1.5m)</span>
-            <span>Grade (0m)</span>
-            <span>Fill (&gt; 3.0m)</span>
-          </div>
-          <div class="dem-legend-wrap" id="demLegendWrap">
-            <div class="legend-subtitle">DEM Elevation Range</div>
-            <div class="legend-bar dem-ramp"></div>
-            <div class="legend-labels">
-              <span id="demMinLabel">99.8 m</span>
-              <span id="demMidLabel">102.6 m</span>
-              <span id="demMaxLabel">105.4 m</span>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel-section">
-          <h2 class="section-title">Saved Marked Zones</h2>
-          <div class="zone-actions">
-            <button id="btnSaveZone" class="btn btn-small btn-secondary">+ Save Current Zone</button>
-          </div>
-          <div id="savedZonesList" class="saved-zones-list">
-            <div class="empty-note">No saved zones yet. Mark an area and save to compare multiple plots.</div>
-          </div>
-        </section>
-      </aside>
-
-      <!-- Center Map Viewport & Bottom Cross-Section -->
       <section class="center-stage">
-        <div class="map-container" id="mapContainer">
-          <canvas id="mapCanvas"></canvas>
+        <div class="map-container">
+          <div id="map"></div>
 
-          <!-- Floating Map Controls -->
-          <div class="map-controls-top-right">
-            <button id="btnZoomIn" class="icon-btn" title="Zoom In">+</button>
-            <button id="btnZoomOut" class="icon-btn" title="Zoom Out">−</button>
-            <button id="btnResetView" class="icon-btn" title="Fit Site to View">⌖</button>
+          <!-- Compact Floating Tool Strip (Top-Left) -->
+          <div class="map-toolbar" id="toolGrid">
+            <button class="pill-tool active" data-tool="inspect" title="Pan &amp; inspect elevations">Pan</button>
+            <button class="pill-tool" data-tool="polygon" title="Click points to mark fill boundary (double-click to finish)">Mark Area</button>
+            <button class="pill-tool" data-tool="pickRoad" title="Click on the road to sample Road RL">Pick Road RL</button>
+            <button class="pill-tool" data-tool="pickContour" title="Click any point or contour to set Target RL">Pick RL</button>
+            <button class="pill-tool" data-tool="section" title="Draw line A–B for cross-section profile">Section</button>
+            <button class="pill-tool danger" id="btnClearPolygon" title="Clear marked area">Clear</button>
           </div>
 
-          <!-- Floating Finish Polygon Bar -->
+          <!-- Floating Finish Polygon Bar (only visible while drawing) -->
           <div id="drawActionBanner" class="draw-banner hidden">
-            <span id="drawBannerText">Click to add vertices…</span>
-            <button id="btnFinishDraw" class="btn btn-small btn-primary">Finish Area</button>
+            <span id="drawBannerText">Click vertices on map…</span>
+            <button id="btnFinishDraw" class="btn btn-small btn-primary">Finish</button>
             <button id="btnUndoVertex" class="btn btn-small btn-secondary">Undo</button>
             <button id="btnCancelDraw" class="btn btn-small btn-secondary">Cancel</button>
           </div>
 
-          <!-- Live Cursor Telemetry HUD -->
-          <div class="telemetry-hud" id="telemetryHud">
+          <!-- Compact Layer Toggles (Bottom-Left) -->
+          <div class="layer-pills">
+            <label class="layer-chip">
+              <input type="checkbox" id="chkSatellite" checked />
+              <span>Satellite</span>
+            </label>
+            <label class="layer-chip">
+              <input type="checkbox" id="chkOrtho" checked />
+              <span>Ortho</span>
+              <input type="range" id="rngOrthoOpacity" min="0" max="100" value="100" class="mini-slider" title="Ortho opacity" />
+            </label>
+            <label class="layer-chip">
+              <input type="checkbox" id="chkContours" checked />
+              <span>Contours</span>
+            </label>
+            <label class="layer-chip">
+              <input type="checkbox" id="chkRoad" checked />
+              <span>Road</span>
+            </label>
+            <label class="layer-chip">
+              <input type="checkbox" id="chkHeatmap" checked />
+              <span>Fill Map</span>
+            </label>
+            <label class="layer-chip">
+              <input type="checkbox" id="chkDem" />
+              <span>DEM</span>
+            </label>
+            <button id="btnFitSite" class="layer-chip-btn" title="Fit site">Fit</button>
+          </div>
+
+          <!-- Minimal Live Cursor Telemetry (Bottom-Center) -->
+          <div class="telemetry-hud">
             <div class="tele-item">
-              <span class="tele-lbl">POS (X, Y)</span>
-              <span class="tele-val" id="teleCoord">0.0, 0.0 m</span>
-            </div>
-            <div class="tele-item">
-              <span class="tele-lbl">GROUND RL</span>
+              <span class="tele-lbl">GROUND</span>
               <span class="tele-val accent-amber" id="teleGroundRL">—</span>
             </div>
             <div class="tele-item">
-              <span class="tele-lbl">TARGET RL</span>
+              <span class="tele-lbl">TARGET</span>
               <span class="tele-val accent-cyan" id="teleTargetRL">—</span>
             </div>
             <div class="tele-item">
-              <span class="tele-lbl">CUT / FILL</span>
+              <span class="tele-lbl">FILL / CUT</span>
               <span class="tele-val" id="teleCutFill">—</span>
             </div>
-            <div class="tele-item">
-              <span class="tele-lbl">VS ROAD</span>
-              <span class="tele-val" id="teleVsRoad">—</span>
-            </div>
-          </div>
-
-          <!-- Scale Bar -->
-          <div class="scale-bar-wrap">
-            <div class="scale-bar" id="scaleBar"></div>
-            <span id="scaleLabel">20 m</span>
           </div>
         </div>
 
-        <!-- Bottom Cross-Section Drawer -->
-        <div class="section-drawer" id="sectionDrawer">
-          <div class="section-drawer-header">
+        <!-- Collapsible Cross-Section Profile Drawer (collapsed by default) -->
+        <div class="section-drawer collapsed" id="sectionDrawer">
+          <div class="section-drawer-header" id="sectionDrawerHeader">
             <div class="section-drawer-title">
               <span>Cross-Section Profile</span>
-              <span class="section-meta" id="sectionMeta">Ground DEM vs Target / Road Datum</span>
+              <span class="section-meta" id="sectionMeta"></span>
             </div>
-            <div class="section-drawer-actions">
-              <button id="btnDrawSectionQuick" class="btn btn-small btn-secondary">Draw New Section Line</button>
-              <button id="btnToggleSection" class="btn btn-small btn-secondary">Collapse</button>
-            </div>
+            <button id="btnToggleSection" class="btn btn-small btn-secondary">Expand</button>
           </div>
-          <div class="section-canvas-wrap" id="sectionCanvasWrap">
+          <div class="section-canvas-wrap">
             <canvas id="sectionCanvas"></canvas>
           </div>
         </div>
       </section>
 
-      <!-- Right Panel: Landfilling Volume & Measurements -->
-      <aside class="panel panel-right">
+      <!-- Focused Right Panel: Datum & Volume Summary -->
+      <aside class="panel-right">
         <section class="panel-section">
-          <h2 class="section-title">Target Level / Datum Basis</h2>
-
           <div class="mode-tabs" id="datumTabs">
-            <button class="mode-tab active" data-mode="road">From Road Height</button>
-            <button class="mode-tab" data-mode="contour">Target / Contour RL</button>
-            <button class="mode-tab" data-mode="sloped">Sloped Grade</button>
+            <button class="mode-tab active" data-mode="road">Road Height</button>
+            <button class="mode-tab" data-mode="contour">Contour / RL</button>
+            <button class="mode-tab" data-mode="sloped">Sloped</button>
           </div>
 
-          <!-- Mode 1: Road Height Reference -->
+          <!-- Road Height Mode -->
           <div id="datumRoadPanel" class="datum-panel">
             <div class="control-row">
-              <label for="inpRoadRL">Reference Road Crown RL (m)</label>
-              <div class="input-with-btn">
-                <input type="number" id="inpRoadRL" step="0.05" value="104.50" class="num-input" />
-                <button id="btnSampleRoadNearest" class="btn btn-small btn-secondary" title="Auto-read Road RL from DEM along road nearest to polygon">Auto</button>
-              </div>
-            </div>
-
-            <div class="control-row">
-              <label class="checkbox-label small">
-                <input type="checkbox" id="chkFollowRoadProfile" checked />
-                <span>Follow nearest road profile RL dynamically</span>
-              </label>
-            </div>
-
-            <div class="control-row">
               <div class="label-between">
-                <label for="rngRoadOffset">Fill Offset from Road Height</label>
+                <label for="rngRoadOffset">Fill Offset vs Road RL</label>
                 <span class="highlight-val" id="valRoadOffset">+0.30 m</span>
               </div>
               <input type="range" id="rngRoadOffset" min="-2.0" max="3.0" step="0.05" value="0.30" class="slider" />
               <div class="quick-pills">
-                <button class="pill" data-offset="0">Flush (0.0m)</button>
+                <button class="pill" data-offset="0">0.0m</button>
                 <button class="pill active" data-offset="0.3">+0.30m</button>
                 <button class="pill" data-offset="0.6">+0.60m</button>
                 <button class="pill" data-offset="1.0">+1.00m</button>
               </div>
             </div>
+            <div class="control-grid-2" style="margin-top:8px;align-items:end">
+              <div class="control-row" style="margin-bottom:0">
+                <label for="inpRoadRL">Road RL (m)</label>
+                <input type="number" id="inpRoadRL" step="0.05" value="100.10" class="num-input full" />
+              </div>
+              <label class="checkbox-label small" style="padding-bottom:6px">
+                <input type="checkbox" id="chkFollowRoadProfile" checked />
+                <span>Auto-follow road</span>
+              </label>
+            </div>
           </div>
 
-          <!-- Mode 2: Uniform / Contour RL -->
+          <!-- Target / Contour RL Mode -->
           <div id="datumContourPanel" class="datum-panel hidden">
             <div class="control-row">
               <div class="label-between">
                 <label for="inpTargetRL">Target Finish RL (m)</label>
-                <button id="btnPickContourMode" class="btn btn-small btn-secondary">Pick on Map</button>
+                <span class="muted-small" id="lblTargetRange">84–116 m</span>
               </div>
-              <input type="number" id="inpTargetRL" step="0.05" value="104.00" class="num-input full" />
+              <input type="number" id="inpTargetRL" step="0.05" value="100.00" class="num-input full" />
+              <input type="range" id="rngTargetRL" min="90" max="115" step="0.05" value="100.00" class="slider" />
             </div>
-            <div class="control-row">
-              <input type="range" id="rngTargetRL" min="99" max="108" step="0.05" value="104.00" class="slider" />
-              <div class="label-between muted-small">
-                <span id="lblTargetMin">99.0 m</span>
-                <span id="lblTargetMax">108.0 m</span>
-              </div>
-            </div>
-            <div class="control-row">
-              <label for="selContourSnap">Or Snap to Contour Elevation</label>
+            <div class="control-row" style="margin-bottom:0">
+              <label for="selContourSnap">Snap to Contour Level</label>
               <select id="selContourSnap" class="select-input full"></select>
             </div>
           </div>
 
-          <!-- Mode 3: Sloped Grade Plane -->
+          <!-- Sloped Grade Mode -->
           <div id="datumSlopedPanel" class="datum-panel hidden">
             <div class="control-grid-2">
               <div class="control-row">
-                <label for="inpSlopeStartRL">Start Point RL (m)</label>
-                <input type="number" id="inpSlopeStartRL" step="0.05" value="104.30" class="num-input full" />
+                <label for="inpSlopeStartRL">Start RL (m)</label>
+                <input type="number" id="inpSlopeStartRL" step="0.05" value="99.90" class="num-input full" />
               </div>
               <div class="control-row">
-                <label for="inpSlopeEndRL">End Point RL (m)</label>
-                <input type="number" id="inpSlopeEndRL" step="0.05" value="105.10" class="num-input full" />
+                <label for="inpSlopeEndRL">End RL (m)</label>
+                <input type="number" id="inpSlopeEndRL" step="0.05" value="100.40" class="num-input full" />
               </div>
             </div>
-            <div class="control-row">
-              <label for="inpCrossSlope">Drainage Cross-Slope away from road (%)</label>
+            <div class="control-row" style="margin-bottom:0">
+              <label for="inpCrossSlope">Cross-Slope (%)</label>
               <input type="number" id="inpCrossSlope" step="0.1" value="-0.5" class="num-input full" />
             </div>
-            <button id="btnPickSlopePoints" class="btn btn-small btn-secondary full">Pick 2 Reference Points on Road</button>
           </div>
         </section>
 
-        <!-- Primary Volume Results -->
+        <!-- Primary KPIs -->
         <section class="panel-section">
-          <h2 class="section-title">Landfilling Volume Summary</h2>
           <div class="kpi-grid">
             <div class="kpi-card kpi-fill">
               <div class="kpi-label">LAND FILL VOLUME</div>
               <div class="kpi-value" id="kpiFillVol">—</div>
-              <div class="kpi-sub" id="kpiFillSub">Compacted in-situ</div>
+              <div class="kpi-sub">Compacted in-situ</div>
             </div>
             <div class="kpi-card kpi-cut">
-              <div class="kpi-label">CUT / EXCAVATION</div>
+              <div class="kpi-label">CUT VOLUME</div>
               <div class="kpi-value" id="kpiCutVol">—</div>
-              <div class="kpi-sub" id="kpiCutSub">Above target RL</div>
+              <div class="kpi-sub">Above target RL</div>
             </div>
             <div class="kpi-card kpi-net">
-              <div class="kpi-label">NET FILL REQUIRED</div>
+              <div class="kpi-label">NET FILL</div>
               <div class="kpi-value" id="kpiNetVol">—</div>
-              <div class="kpi-sub" id="kpiNetSub">Fill − Cut balance</div>
+              <div class="kpi-sub">Fill − Cut</div>
             </div>
             <div class="kpi-card kpi-area">
               <div class="kpi-label">MARKED AREA</div>
@@ -460,142 +223,141 @@
           </div>
         </section>
 
-        <!-- Detailed Measurements -->
+        <!-- Measurements -->
         <section class="panel-section">
-          <h2 class="section-title">All Area &amp; Elevation Measurements</h2>
+          <h2 class="section-title">Site Measurements</h2>
           <table class="metrics-table">
             <tbody>
               <tr><td>Perimeter</td><td class="num" id="metPerimeter">—</td></tr>
-              <tr><td>3D Terrain Surface Area</td><td class="num" id="metSurfaceArea">—</td></tr>
-              <tr><td>Area (Acres / Hectares)</td><td class="num" id="metAreaUnits">—</td></tr>
-              <tr><td>Existing Ground Min / Max RL</td><td class="num" id="metGroundMinMax">—</td></tr>
-              <tr><td>Existing Ground Mean RL</td><td class="num" id="metGroundMean">—</td></tr>
-              <tr><td>Target / Road Design Mean RL</td><td class="num" id="metTargetMean">—</td></tr>
-              <tr><td>Mean Fill Depth</td><td class="num accent-cyan" id="metMeanFill">—</td></tr>
-              <tr><td>Max Fill Depth</td><td class="num accent-cyan" id="metMaxFill">—</td></tr>
+              <tr><td>Area (Acres / Ha)</td><td class="num" id="metAreaUnits">—</td></tr>
+              <tr><td>Ground Min / Max RL</td><td class="num" id="metGroundMinMax">—</td></tr>
+              <tr><td>Ground Mean RL</td><td class="num" id="metGroundMean">—</td></tr>
+              <tr><td>Design Mean RL</td><td class="num" id="metTargetMean">—</td></tr>
+              <tr><td>Mean / Max Fill Depth</td><td class="num accent-cyan" id="metFillDepths">—</td></tr>
               <tr><td>Max Cut Depth</td><td class="num accent-red" id="metMaxCut">—</td></tr>
             </tbody>
           </table>
         </section>
 
-        <!-- Earthwork Logistics & Bulking -->
+        <!-- Borrow Earth -->
         <section class="panel-section">
-          <h2 class="section-title">Borrow Earth &amp; Logistics</h2>
           <div class="control-grid-2">
-            <div class="control-row">
-              <label for="inpBulking">Compaction / Shrink Factor</label>
+            <div class="control-row" style="margin-bottom:4px">
+              <label for="inpBulking">Compaction Factor</label>
               <input type="number" id="inpBulking" step="0.05" min="1.0" max="1.6" value="1.20" class="num-input full" />
             </div>
-            <div class="control-row">
-              <label for="inpTruckCap">Dumper Capacity (m³)</label>
+            <div class="control-row" style="margin-bottom:4px">
+              <label for="inpTruckCap">Dumper (m³)</label>
               <input type="number" id="inpTruckCap" step="1" min="4" max="35" value="16" class="num-input full" />
             </div>
           </div>
           <div class="logistics-strip">
-            <div>
-              <span class="log-lbl">Loose Borrow Soil</span>
-              <strong id="metLooseFill">—</strong>
-            </div>
-            <div>
-              <span class="log-lbl">Est. Dumper Trips</span>
-              <strong id="metTruckTrips">—</strong>
-            </div>
+            <div><span class="log-lbl">Loose Borrow</span><strong id="metLooseFill">—</strong></div>
+            <div><span class="log-lbl">Dumper Trips</span><strong id="metTruckTrips">—</strong></div>
           </div>
         </section>
 
-        <!-- Depth Distribution Table -->
+        <!-- Depth Bands -->
         <section class="panel-section">
-          <h2 class="section-title">Fill Depth Breakdown</h2>
+          <h2 class="section-title">Depth Breakdown</h2>
           <table class="band-table">
             <thead>
-              <tr>
-                <th>Depth Band</th>
-                <th class="num">Area (m²)</th>
-                <th class="num">Volume (m³)</th>
-              </tr>
+              <tr><th>Depth Band</th><th class="num">Area (m²)</th><th class="num">Volume (m³)</th></tr>
             </thead>
-            <tbody id="depthBandsBody">
-              <tr><td colspan="3" class="empty-note">Mark an area to compute bands</td></tr>
-            </tbody>
+            <tbody id="depthBandsBody"></tbody>
           </table>
         </section>
       </aside>
     </main>
   </div>
 
-  <!-- Upload Survey Data Modal -->
+  <!-- Upload Custom Survey / KML / AutoCAD DXF Modal -->
   <div id="uploadModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="uploadModalTitle">Load Your Own Drone Survey Files</h3>
+        <h3 id="uploadModalTitle">Upload Custom Survey, KML or AutoCAD (.dxf)</h3>
         <button id="btnCloseUpload" class="icon-btn" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
-        <p class="modal-intro">
-          Everything runs 100% locally in your browser — no files are uploaded to any server.
-          Provide a <strong>DEM GeoTIFF</strong> (required for your site's elevations) and optionally an <strong>Orthomosaic</strong> &amp; <strong>Contours GeoJSON</strong>.
-        </p>
-
-        <div class="upload-field">
-          <label for="fileDem">1. Drone DEM Raster (<code>.tif</code> / <code>.tiff</code> GeoTIFF, elevation in meters)</label>
-          <input type="file" id="fileDem" accept=".tif,.tiff" />
-          <div class="field-status" id="statusDem">Not selected</div>
+        <div class="upload-group">
+          <div class="upload-title">Quick Overlay on Current Survey</div>
+          <div class="upload-field">
+            <label for="quickKmlFile">Upload Custom <code>.KML</code> Area Boundary</label>
+            <input type="file" id="quickKmlFile" accept=".kml" />
+            <div id="kmlZonesList" class="kml-list"></div>
+          </div>
+          <div class="upload-field">
+            <label for="quickCadFile">Overlay AutoCAD Drawing (<code>.dxf</code>)</label>
+            <input type="file" id="quickCadFile" accept=".dxf" />
+            <div id="cadControlsBox" class="cad-box hidden">
+              <div class="control-grid-2">
+                <div class="control-row">
+                  <label for="selCadScale">Unit Scale</label>
+                  <select id="selCadScale" class="select-input full">
+                    <option value="1">1.0 (Meters)</option>
+                    <option value="0.001">0.001 (mm → m)</option>
+                    <option value="0.3048">0.3048 (ft → m)</option>
+                  </select>
+                </div>
+                <div class="control-row">
+                  <label for="inpCadRot">Rotate (°)</label>
+                  <input type="number" id="inpCadRot" value="0" step="1" class="num-input full" />
+                </div>
+              </div>
+              <div class="control-grid-2">
+                <div class="control-row"><label for="inpCadOffX">Shift X (m)</label><input type="number" id="inpCadOffX" value="0" step="1" class="num-input full" /></div>
+                <div class="control-row"><label for="inpCadOffY">Shift Y (m)</label><input type="number" id="inpCadOffY" value="0" step="1" class="num-input full" /></div>
+              </div>
+              <div style="display:flex;gap:6px;margin-top:6px">
+                <button id="btnCenterCad" class="btn btn-small btn-secondary">Center on Site</button>
+                <button id="btnCadToFillArea" class="btn btn-small btn-primary hidden">Use CAD Poly as Fill</button>
+                <select id="selCadPolygon" class="select-input hidden" style="flex:1;height:26px"></select>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div class="upload-field">
-          <label for="fileOrtho">2. Drone Orthomosaic (<code>.tif</code> GeoTIFF or <code>.png</code>/<code>.jpg</code> aligned to DEM bounds)</label>
-          <input type="file" id="fileOrtho" accept=".tif,.tiff,.png,.jpg,.jpeg,.webp" />
-          <div class="field-status" id="statusOrtho">Optional — DEM hillshade will be shown if omitted</div>
+        <div class="upload-group">
+          <div class="upload-title">Replace Full Site Survey (Client-Side)</div>
+          <div class="upload-field">
+            <label for="fileDem">DEM GeoTIFF (<code>.tif</code>)</label>
+            <input type="file" id="fileDem" accept=".tif,.tiff" />
+          </div>
+          <div class="upload-field">
+            <label for="fileOrtho">Orthomosaic (<code>.tif</code> / <code>.png</code> / <code>.jpg</code>)</label>
+            <input type="file" id="fileOrtho" accept=".tif,.tiff,.png,.jpg,.jpeg,.webp" />
+          </div>
+          <div class="upload-field">
+            <label for="fileContours">Contours (<code>.geojson</code>) — optional</label>
+            <input type="file" id="fileContours" accept=".geojson,.json" />
+          </div>
+          <div class="upload-field">
+            <label for="fileRoad">Road Alignment (<code>.geojson</code>) — optional</label>
+            <input type="file" id="fileRoad" accept=".geojson,.json" />
+          </div>
         </div>
-
-        <div class="upload-field">
-          <label for="fileContours">3. Contours Vector (<code>.geojson</code> / <code>.json</code>) — optional (auto-extracted from DEM if omitted)</label>
-          <input type="file" id="fileContours" accept=".geojson,.json" />
-          <div class="field-status" id="statusContours">Optional — auto-generated from DEM</div>
-        </div>
-
-        <div class="upload-field">
-          <label for="fileRoad">4. Road Alignment / Boundary (<code>.geojson</code> / <code>.json</code>) — optional</label>
-          <input type="file" id="fileRoad" accept=".geojson,.json" />
-          <div class="field-status" id="statusRoad">Optional — or pick Road RL directly on map</div>
-        </div>
-
-        <div class="upload-field">
-          <label for="fileModalKml">5. Custom Area Survey (<code>.kml</code>) or AutoCAD Drawing (<code>.dxf</code>) — optional</label>
-          <input type="file" id="fileModalKml" accept=".kml,.dxf" />
-          <div class="field-status" id="statusModalKml">Optional — auto-projects KML (WGS84 → UTM) or overlays DXF</div>
-        </div>
-
         <div id="uploadError" class="error-box hidden"></div>
       </div>
       <div class="modal-footer">
-        <button id="btnResetDemo" class="btn btn-secondary">Restore Built-in Demo Site</button>
-        <button id="btnApplySurvey" class="btn btn-primary">Load Into Web UI</button>
+        <button id="btnResetBogibeel" class="btn btn-secondary">Reset Bogibeel Site</button>
+        <button id="btnApplySurvey" class="btn btn-primary">Load DEM Survey</button>
       </div>
     </div>
   </div>
 
-  <!-- 3D Terrain & Fill Prism Modal -->
+  <!-- 3D View Modal -->
   <div id="modal3D" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal3DTitle">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h3 id="modal3DTitle">3D Terrain &amp; Landfilling Surface Preview</h3>
+        <h3 id="modal3DTitle">3D Terrain &amp; Landfilling Surface</h3>
         <div class="modal-header-controls">
-          <label class="checkbox-label small">
-            <input type="checkbox" id="chk3DFillPlane" checked />
-            <span>Show Fill Level Plane</span>
-          </label>
-          <label class="small-inline">
-            Exaggeration:
-            <input type="range" id="rng3DExag" min="1" max="8" step="0.5" value="3" class="slider-mini" />
-            <span id="val3DExag">3.0×</span>
-          </label>
+          <label class="checkbox-label small"><input type="checkbox" id="chk3DFillPlane" checked /><span>Fill Plane</span></label>
+          <label class="small-inline">Exag: <input type="range" id="rng3DExag" min="1" max="8" step="0.5" value="3" class="slider-mini" /><span id="val3DExag">3.0×</span></label>
           <button id="btnClose3D" class="icon-btn" aria-label="Close">×</button>
         </div>
       </div>
       <div class="modal-body body-3d">
         <canvas id="canvas3D"></canvas>
-        <div class="hint-3d">Drag to orbit • Scroll to zoom • Cyan surface = Target / Road Fill Level inside marked area</div>
       </div>
     </div>
   </div>

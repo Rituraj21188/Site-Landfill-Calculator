@@ -1,352 +1,289 @@
-import { evaluateTargetRL, pointInPolygon, sampleDEM, nearestRoadInfo } from "./volume-engine.js";
-import { transformCadPoint } from "./cad-kml-loader.js";
+import { evaluateTargetRL, pointInPolygon, sampleDEM } from "./volume-engine.js";
+import { latLonToUTM, utmToLatLon, transformCadPoint } from "./cad-kml-loader.js";
 
 /**
- * Interactive 2D Geo-referenced Engineering Canvas Viewport
- * Handles Orthomosaic, DEM Hillshade, Contours, Cut/Fill Heatmap,
- * Road Alignment, Polygon Drawing & Vertex Dragging, Cross-Section & Distance Tools.
+ * MapLibre GL JS Hybrid Satellite Viewport
+ * Georeferences transparent Drone Orthomosaic, DEM Hillshade, QGIS Contours,
+ * Road Alignment, Cut/Fill Heatmap, KML/CAD Overlays, and Polygon Editing
+ * onto Esri World Imagery + Hybrid Roads & Labels.
  */
 export class MapViewport {
-  constructor(canvas, container, callbacks) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
+  constructor(container, callbacks) {
     this.container = container;
     this.cb = callbacks;
 
     this.survey = null;
-    this.contours = [];
+    this.contoursGeoJSON = null;
     this.layers = {
+      satellite: true,
       ortho: true,
       orthoOpacity: 1.0,
       dem: false,
-      demOpacity: 0.7,
+      demOpacity: 0.65,
       contours: true,
       contourLabels: true,
       road: true,
       heatmap: true,
-      heatmapOpacity: 0.65,
+      heatmapOpacity: 0.58,
       cad: true,
       kml: true
     };
 
-    this.cadOverlay = null;
-    this.kmlOverlay = null;
-    this.draggingCad = null;
-
     this.tool = "inspect";
     this.polygon = [];
     this.draftPolygon = [];
-    this.rectStart = null;
-    this.rectEnd = null;
     this.sectionLine = null;
     this.draftSectionStart = null;
-    this.measurePts = [];
     this.datum = null;
+    this.cadOverlay = null;
+    this.kmlOverlay = null;
 
-    // Camera: world (wx, wy) -> screen (sx, sy)
-    this.cam = { cx: 120, cy: 90, pxPerMeter: 3.5 };
-    this.mouseWorld = null;
-    this.hoverVertexIdx = -1;
-    this.draggingVertexIdx = -1;
-    this.isPanning = false;
-    this.panStart = null;
+    this.vertexMarkers = [];
+    this.sectionMarkers = [];
+    this.isReady = false;
+    this._pendingInit = false;
 
-    // Cached offscreen rasters
-    this.demCanvas = null;
-    this.heatmapCanvas = null;
-    this.heatmapBounds = null;
+    this._initMap();
+  }
+
+  _initMap() {
+    if (!window.maplibregl) {
+      throw new Error("MapLibre GL JS failed to load.");
+    }
+
+    this.map = new window.maplibregl.Map({
+      container: this.container,
+      preserveDrawingBuffer: true, // Needed for PDF Report snapshot
+      maxZoom: 21,
+      style: {
+        version: 8,
+        glyphs: "https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf",
+        sources: {
+          "esri-satellite": {
+            type: "raster",
+            tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
+            tileSize: 256,
+            maxzoom: 19,
+            attribution: "Tiles © Esri"
+          },
+          "esri-roads": {
+            type: "raster",
+            tiles: ["https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}"],
+            tileSize: 256,
+            maxzoom: 19
+          },
+          "esri-labels": {
+            type: "raster",
+            tiles: ["https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"],
+            tileSize: 256,
+            maxzoom: 19
+          }
+        },
+        layers: [
+          { id: "bg-dark", type: "background", paint: { "background-color": "#0b111a" } },
+          { id: "sat-base", type: "raster", source: "esri-satellite" },
+          { id: "sat-roads", type: "raster", source: "esri-roads", paint: { "raster-opacity": 0.78 } },
+          { id: "sat-labels", type: "raster", source: "esri-labels", paint: { "raster-opacity": 0.9 } }
+        ]
+      },
+      center: [94.6938, 27.4582],
+      zoom: 15.5
+    });
+
+    this.map.addControl(new window.maplibregl.NavigationControl({ showCompass: true }), "top-right");
+    this.map.addControl(new window.maplibregl.ScaleControl({ maxWidth: 110, unit: "metric" }), "bottom-right");
+
+    this.map.on("load", () => {
+      this.isReady = true;
+      this._ensureLayers();
+      if (this._pendingInit) {
+        this._pendingInit = false;
+        this._syncSurveyToMap();
+      }
+    });
 
     this._bindEvents();
-    this.resize();
   }
 
-  setSurvey(survey, contours) {
-    this.survey = survey;
-    this.contours = contours || [];
-    this._buildDemRaster();
-    this.fitToSite();
-  }
-
-  setContours(contours) {
-    this.contours = contours || [];
-    this.render();
-  }
-
-  setPolygon(poly) {
-    this.polygon = poly ? poly.map((p) => ({ ...p })) : [];
-    this.rebuildHeatmap();
-    this.render();
-  }
-
-  setSectionLine(line) {
-    this.sectionLine = line ? line.map((p) => ({ ...p })) : null;
-    this.render();
-  }
-
-  setDatum(datum) {
-    this.datum = datum;
-    this.rebuildHeatmap();
-    this.render();
-  }
-
-  setTool(tool) {
-    this.tool = tool;
-    this.draftPolygon = [];
-    this.rectStart = null;
-    this.rectEnd = null;
-    this.draftSectionStart = null;
-    if (tool !== "measure") this.measurePts = [];
-    this.container.classList.toggle("tool-crosshair", tool !== "inspect");
-    this.render();
-  }
-
-  fitToSite() {
-    if (!this.survey) return;
-    const b = this.survey.dem.bounds;
-    const w = b.maxX - b.minX;
-    const h = b.maxY - b.minY;
-    const cw = this.canvas.clientWidth || 800;
-    const ch = this.canvas.clientHeight || 500;
-    this.cam.cx = (b.minX + b.maxX) / 2;
-    this.cam.cy = (b.minY + b.maxY) / 2;
-    this.cam.pxPerMeter = Math.min((cw * 0.88) / w, (ch * 0.86) / h);
-    this.render();
-  }
-
-  zoomBy(factor, screenPt) {
-    const before = screenPt ? this.screenToWorld(screenPt.x, screenPt.y) : { x: this.cam.cx, y: this.cam.cy };
-    this.cam.pxPerMeter = Math.max(0.4, Math.min(45, this.cam.pxPerMeter * factor));
-    if (screenPt) {
-      const after = this.screenToWorld(screenPt.x, screenPt.y);
-      this.cam.cx += before.x - after.x;
-      this.cam.cy += before.y - after.y;
+  toLngLat(pt) {
+    const dem = this.survey?.dem;
+    if (!dem) return [94.6938, 27.4582];
+    if (dem.utmZone) {
+      return utmToLatLon(pt.x, pt.y, dem.utmZone, false);
     }
-    this.render();
+    // Local fallback (Synthetic Demo): anchor around (94.693, 27.458)
+    const lat0 = 27.458;
+    const lon0 = 94.693;
+    return [
+      lon0 + pt.x / (111319.9 * Math.cos((lat0 * Math.PI) / 180)),
+      lat0 + pt.y / 111132.92
+    ];
   }
 
-  resize() {
-    const dpr = window.devicePixelRatio || 1;
-    const w = this.container.clientWidth;
-    const h = this.container.clientHeight;
-    if (w === 0 || h === 0) return;
-    this.canvas.width = Math.floor(w * dpr);
-    this.canvas.height = Math.floor(h * dpr);
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.render();
-  }
-
-  worldToScreen(wx, wy) {
-    const cw = this.canvas.clientWidth;
-    const ch = this.canvas.clientHeight;
+  toWorld(lngLat) {
+    const dem = this.survey?.dem;
+    if (!dem) return { x: 0, y: 0 };
+    if (dem.utmZone) {
+      const u = latLonToUTM(lngLat.lat, lngLat.lng, dem.utmZone);
+      return { x: u.easting, y: u.northing };
+    }
+    const lat0 = 27.458;
+    const lon0 = 94.693;
     return {
-      x: cw / 2 + (wx - this.cam.cx) * this.cam.pxPerMeter,
-      y: ch / 2 - (wy - this.cam.cy) * this.cam.pxPerMeter
+      x: (lngLat.lng - lon0) * (111319.9 * Math.cos((lat0 * Math.PI) / 180)),
+      y: (lngLat.lat - lat0) * 111132.92
     };
   }
 
-  screenToWorld(sx, sy) {
-    const cw = this.canvas.clientWidth;
-    const ch = this.canvas.clientHeight;
-    return {
-      x: this.cam.cx + (sx - cw / 2) / this.cam.pxPerMeter,
-      y: this.cam.cy - (sy - ch / 2) / this.cam.pxPerMeter
-    };
+  _boundsToCorners(b) {
+    return [
+      this.toLngLat({ x: b.minX, y: b.maxY }),
+      this.toLngLat({ x: b.maxX, y: b.maxY }),
+      this.toLngLat({ x: b.maxX, y: b.minY }),
+      this.toLngLat({ x: b.minX, y: b.minY })
+    ];
   }
 
-  _buildDemRaster() {
-    if (!this.survey) return;
-    const dem = this.survey.dem;
-    const { width, height, data, minZ, maxZ, noData, cellSizeX, cellSizeY } = dem;
-    const c = document.createElement("canvas");
-    c.width = width;
-    c.height = height;
-    const g = c.getContext("2d");
-    const img = g.createImageData(width, height);
-    const px = img.data;
-    const span = Math.max(0.1, maxZ - minZ);
-    const valid = (v) => Number.isFinite(v) && (noData === null || v !== noData);
-
-    // Hypsometric ramp stops: deep blue -> emerald -> yellow -> orange -> white
-    const ramp = (t) => {
-      const stops = [
-        [0.0, [29, 78, 216]],
-        [0.3, [16, 185, 129]],
-        [0.6, [234, 179, 8]],
-        [0.85, [234, 88, 12]],
-        [1.0, [248, 250, 252]]
-      ];
-      for (let i = 0; i < stops.length - 1; i++) {
-        const [t0, c0] = stops[i];
-        const [t1, c1] = stops[i + 1];
-        if (t <= t1) {
-          const k = (t - t0) / (t1 - t0);
-          return [
-            c0[0] + (c1[0] - c0[0]) * k,
-            c0[1] + (c1[1] - c0[1]) * k,
-            c0[2] + (c1[2] - c0[2]) * k
-          ];
-        }
-      }
-      return stops[stops.length - 1][1];
-    };
-
-    for (let r = 0; r < height; r++) {
-      for (let col = 0; col < width; col++) {
-        const idx = r * width + col;
-        const z = data[idx];
-        const p = idx * 4;
-        if (!valid(z)) {
-          px[p + 3] = 0;
-          continue;
-        }
-        const zR = col + 1 < width && valid(data[idx + 1]) ? data[idx + 1] : z;
-        const zD = r + 1 < height && valid(data[idx + width]) ? data[idx + width] : z;
-        const dzdx = (zR - z) / cellSizeX;
-        const dzdy = (z - zD) / cellSizeY;
-        const hill = 0.72 + Math.max(-0.35, Math.min(0.35, (-dzdx * 0.55 + dzdy * 0.55) * 0.7));
-
-        const t = Math.max(0, Math.min(1, (z - minZ) / span));
-        const rgb = ramp(t);
-        px[p] = Math.min(255, rgb[0] * hill);
-        px[p + 1] = Math.min(255, rgb[1] * hill);
-        px[p + 2] = Math.min(255, rgb[2] * hill);
-        px[p + 3] = 255;
-      }
-    }
-    g.putImageData(img, 0, 0);
-    this.demCanvas = c;
+  _emptyFC() {
+    return { type: "FeatureCollection", features: [] };
   }
 
-  rebuildHeatmap() {
-    if (!this.survey || !this.datum || !this.polygon || this.polygon.length < 3) {
-      this.heatmapCanvas = null;
-      this.heatmapBounds = null;
-      return;
-    }
+  _ensureLayers() {
+    const m = this.map;
+    if (m.getSource("ortho-img")) return;
 
-    const dem = this.survey.dem;
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const p of this.polygon) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
-    }
-    minX = Math.max(dem.bounds.minX, minX);
-    maxX = Math.min(dem.bounds.maxX, maxX);
-    minY = Math.max(dem.bounds.minY, minY);
-    maxY = Math.min(dem.bounds.maxY, maxY);
-    if (maxX <= minX || maxY <= minY) {
-      this.heatmapCanvas = null;
-      return;
-    }
+    const dummyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    const dummyCoords = [[94.688, 27.463], [94.699, 27.463], [94.699, 27.453], [94.688, 27.453]];
 
-    const maxRes = 240;
-    const w = Math.min(maxRes, Math.max(40, Math.ceil((maxX - minX) / dem.cellSizeX)));
-    const h = Math.min(maxRes, Math.max(40, Math.ceil((maxY - minY) / dem.cellSizeY)));
-    const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    const g = c.getContext("2d");
-    const img = g.createImageData(w, h);
-    const px = img.data;
+    m.addSource("ortho-img", { type: "image", url: dummyPng, coordinates: dummyCoords });
+    m.addLayer({ id: "ortho-layer", type: "raster", source: "ortho-img", paint: { "raster-opacity": this.layers.orthoOpacity, "raster-fade-duration": 0 } });
 
-    for (let r = 0; r < h; r++) {
-      const y = maxY - ((r + 0.5) / h) * (maxY - minY);
-      for (let col = 0; col < w; col++) {
-        const x = minX + ((col + 0.5) / w) * (maxX - minX);
-        const p = (r * w + col) * 4;
-        if (!pointInPolygon(x, y, this.polygon)) {
-          px[p + 3] = 0;
-          continue;
-        }
-        const gz = sampleDEM(dem, x, y);
-        if (gz === null) {
-          px[p + 3] = 0;
-          continue;
-        }
-        const tz = evaluateTargetRL(x, y, this.datum, this.survey.roadSegments || this.survey.roadLine);
-        const diff = tz - gz; // + = fill, - = cut
+    m.addSource("ortho-tiles", {
+      type: "raster",
+      tiles: ["./data/ortho_tiles/{z}/{x}/{y}.webp"],
+      tileSize: 256,
+      minzoom: 15,
+      maxzoom: 20,
+      bounds: [94.688102, 27.453198, 94.699585, 27.463246]
+    });
+    m.addLayer({
+      id: "ortho-tiles-layer",
+      type: "raster",
+      source: "ortho-tiles",
+      layout: { visibility: "none" },
+      paint: { "raster-opacity": this.layers.orthoOpacity, "raster-fade-duration": 0 }
+    });
 
-        let R, G, B;
-        if (Math.abs(diff) <= 0.05) {
-          // On grade: emerald green
-          R = 34; G = 197; B = 94;
-        } else if (diff > 0) {
-          // Fill: cyan -> deep blue
-          const t = Math.min(1, diff / 3.0);
-          R = 56 * (1 - t) + 29 * t;
-          G = 189 * (1 - t) + 78 * t;
-          B = 248 * (1 - t) + 216 * t;
-        } else {
-          // Cut: orange -> crimson
-          const t = Math.min(1, (-diff) / 1.5);
-          R = 249 * (1 - t) + 239 * t;
-          G = 115 * (1 - t) + 68 * t;
-          B = 22 * (1 - t) + 68 * t;
-        }
-        px[p] = R;
-        px[p + 1] = G;
-        px[p + 2] = B;
-        px[p + 3] = 220;
+    m.addSource("dem-img", { type: "image", url: dummyPng, coordinates: dummyCoords });
+    m.addLayer({ id: "dem-layer", type: "raster", source: "dem-img", layout: { visibility: this.layers.dem ? "visible" : "none" }, paint: { "raster-opacity": this.layers.demOpacity, "raster-fade-duration": 0 } });
+
+    m.addSource("heatmap-img", { type: "image", url: dummyPng, coordinates: dummyCoords });
+    m.addLayer({ id: "heatmap-layer", type: "raster", source: "heatmap-img", paint: { "raster-opacity": this.layers.heatmapOpacity, "raster-fade-duration": 0 } });
+
+    m.addSource("contours-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({
+      id: "contours-minor",
+      type: "line",
+      source: "contours-src",
+      filter: ["!=", ["%", ["round", ["get", "ELEV"]], 5], 0],
+      paint: { "line-color": "#fbbf24", "line-width": 0.9, "line-opacity": 0.45 }
+    });
+    m.addLayer({
+      id: "contours-major",
+      type: "line",
+      source: "contours-src",
+      filter: ["==", ["%", ["round", ["get", "ELEV"]], 5], 0],
+      paint: { "line-color": "#fde047", "line-width": 1.65, "line-opacity": 0.85 }
+    });
+    m.addLayer({
+      id: "contours-labels",
+      type: "symbol",
+      source: "contours-src",
+      minzoom: 15.2,
+      layout: {
+        "symbol-placement": "line",
+        "symbol-spacing": 240,
+        "text-field": ["concat", ["to-string", ["get", "ELEV"]], "m"],
+        "text-size": 10.5,
+        "text-font": ["Open Sans Semibold"]
+      },
+      paint: {
+        "text-color": "#fef08a",
+        "text-halo-color": "rgba(11, 17, 26, 0.9)",
+        "text-halo-width": 1.6
       }
-    }
+    });
 
-    g.putImageData(img, 0, 0);
-    this.heatmapCanvas = c;
-    this.heatmapBounds = { minX, maxX, minY, maxY };
+    m.addSource("road-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({
+      id: "road-line",
+      type: "line",
+      source: "road-src",
+      paint: { "line-color": "#f97316", "line-width": 3, "line-dasharray": [3, 2] }
+    });
+
+    m.addSource("road-pts-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({
+      id: "road-pts-circle",
+      type: "circle",
+      source: "road-pts-src",
+      paint: { "circle-radius": 4, "circle-color": "#fb923c", "circle-stroke-width": 1.5, "circle-stroke-color": "#0b111a" }
+    });
+    m.addLayer({
+      id: "road-pts-label",
+      type: "symbol",
+      source: "road-pts-src",
+      layout: {
+        "text-field": ["get", "label"],
+        "text-size": 10.5,
+        "text-offset": [1.1, 0],
+        "text-anchor": "left",
+        "text-font": ["Open Sans Semibold"]
+      },
+      paint: {
+        "text-color": "#fed7aa",
+        "text-halo-color": "rgba(11, 17, 26, 0.92)",
+        "text-halo-width": 1.8
+      }
+    });
+
+    m.addSource("kml-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({ id: "kml-fill", type: "fill", source: "kml-src", paint: { "fill-color": "#c084fc", "fill-opacity": 0.14 } });
+    m.addLayer({ id: "kml-line", type: "line", source: "kml-src", paint: { "line-color": "#c084fc", "line-width": 2.2, "line-dasharray": [4, 2] } });
+
+    m.addSource("cad-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({ id: "cad-line", type: "line", source: "cad-src", paint: { "line-color": ["coalesce", ["get", "color"], "#22d3ee"], "line-width": 1.6 } });
+
+    m.addSource("poly-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({ id: "poly-fill", type: "fill", source: "poly-src", paint: { "fill-color": "#38bdf8", "fill-opacity": 0.08 } });
+    m.addLayer({ id: "poly-outline", type: "line", source: "poly-src", paint: { "line-color": "#38bdf8", "line-width": 2.5 } });
+
+    m.addSource("draft-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({ id: "draft-line", type: "line", source: "draft-src", paint: { "line-color": "#fde047", "line-width": 2.2, "line-dasharray": [3, 2] } });
+
+    m.addSource("section-src", { type: "geojson", data: this._emptyFC() });
+    m.addLayer({ id: "section-line", type: "line", source: "section-src", paint: { "line-color": "#ec4899", "line-width": 2.6 } });
   }
 
   _bindEvents() {
-    const getPos = (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-    };
+    this.map.on("mousemove", (e) => {
+      const wp = this.toWorld(e.lngLat);
+      this.cb.onHover?.(wp, e.lngLat);
 
-    const findVertexNear = (sx, sy) => {
-      if (!this.polygon || this.polygon.length === 0) return -1;
-      for (let i = 0; i < this.polygon.length; i++) {
-        const sp = this.worldToScreen(this.polygon[i].x, this.polygon[i].y);
-        if (Math.hypot(sp.x - sx, sp.y - sy) <= 9) return i;
+      if (this.tool === "polygon" && this.draftPolygon.length > 0) {
+        this._updateDraftLine(wp);
+      } else if (this.tool === "section" && this.draftSectionStart) {
+        this._updateSectionGeoJSON([this.draftSectionStart, wp]);
       }
-      return -1;
-    };
+    });
 
-    this.canvas.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
-      const sp = getPos(e);
-      const wp = this.screenToWorld(sp.x, sp.y);
-
-      if (this.tool === "inspect") {
-        const vIdx = findVertexNear(sp.x, sp.y);
-        if (vIdx >= 0) {
-          this.draggingVertexIdx = vIdx;
-          return;
-        }
-        this.isPanning = true;
-        this.panStart = { sx: sp.x, sy: sp.y, cx: this.cam.cx, cy: this.cam.cy };
-        this.container.style.cursor = "grabbing";
-        return;
-      }
+    this.map.on("click", (e) => {
+      const wp = this.toWorld(e.lngLat);
 
       if (this.tool === "polygon") {
-        // Close if clicking near first vertex with >= 3 points
-        if (this.draftPolygon.length >= 3) {
-          const firstSp = this.worldToScreen(this.draftPolygon[0].x, this.draftPolygon[0].y);
-          if (Math.hypot(firstSp.x - sp.x, firstSp.y - sp.y) <= 11) {
-            this.finishDraftPolygon();
-            return;
-          }
-        }
         this.draftPolygon.push(wp);
         this.cb.onDraftPolygonChange?.(this.draftPolygon.length);
-        this.render();
-        return;
-      }
-
-      if (this.tool === "rect") {
-        this.rectStart = wp;
-        this.rectEnd = wp;
+        this._updateDraftLine(wp);
         return;
       }
 
@@ -366,675 +303,417 @@ export class MapViewport {
         } else {
           this.sectionLine = [this.draftSectionStart, wp];
           this.draftSectionStart = null;
+          this._updateSectionGeoJSON(this.sectionLine);
           this.cb.onSectionComplete?.(this.sectionLine);
         }
-        this.render();
-        return;
-      }
-
-      if (this.tool === "moveCad" && this.cadOverlay) {
-        this.draggingCad = {
-          startWorld: wp,
-          origX: this.cadOverlay.placement.offsetX,
-          origY: this.cadOverlay.placement.offsetY
-        };
-        this.container.style.cursor = "grabbing";
-        return;
-      }
-
-      if (this.tool === "measure") {
-        this.measurePts.push(wp);
-        this.render();
       }
     });
 
-    this.canvas.addEventListener("dblclick", (e) => {
+    this.map.on("dblclick", (e) => {
       if (this.tool === "polygon" && this.draftPolygon.length >= 3) {
         e.preventDefault();
-        // Remove duplicate point from second click of dblclick if very close
-        if (this.draftPolygon.length > 3) {
-          const a = this.draftPolygon[this.draftPolygon.length - 1];
-          const b = this.draftPolygon[this.draftPolygon.length - 2];
-          if (Math.hypot(a.x - b.x, a.y - b.y) * this.cam.pxPerMeter < 6) {
-            this.draftPolygon.pop();
-          }
-        }
+        // Remove the extra click added by the second click of dblclick
+        if (this.draftPolygon.length > 3) this.draftPolygon.pop();
         this.finishDraftPolygon();
-      } else if (this.tool === "measure" && this.measurePts.length >= 2) {
-        this.measurePts = [];
-        this.render();
       }
     });
+  }
 
-    window.addEventListener("mousemove", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
-      if (!inside && !this.isPanning && this.draggingVertexIdx < 0 && !this.rectStart) return;
+  setSurvey(survey, contoursGeoJSON) {
+    this.survey = survey;
+    this.contoursGeoJSON = contoursGeoJSON;
+    if (!this.isReady) {
+      this._pendingInit = true;
+      return;
+    }
+    this._syncSurveyToMap();
+  }
 
-      const sp = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-      const wp = this.screenToWorld(sp.x, sp.y);
-      this.mouseWorld = wp;
+  _syncSurveyToMap() {
+    if (!this.survey || !this.isReady) return;
+    const m = this.map;
 
-      if (this.draggingVertexIdx >= 0) {
-        this.polygon[this.draggingVertexIdx] = wp;
-        this.rebuildHeatmap();
-        this.cb.onPolygonChanged?.(this.polygon);
-        this.render();
-        return;
+    // 1. Ortho (high-res XYZ WebP tiles if present, otherwise single image source)
+    const ortho = this.survey.ortho;
+    if (ortho && ortho.tilesUrl) {
+      m.setLayoutProperty("ortho-layer", "visibility", "none");
+      m.setLayoutProperty("ortho-tiles-layer", "visibility", this.layers.ortho ? "visible" : "none");
+    } else if (ortho && (ortho.url || ortho.image)) {
+      m.setLayoutProperty("ortho-tiles-layer", "visibility", "none");
+      const url = ortho.url || (ortho.image.toDataURL ? ortho.image.toDataURL("image/webp", 0.9) : ortho.image.src);
+      const coords = ortho.wgs84Corners || this._boundsToCorners(ortho.bounds);
+      m.getSource("ortho-img").updateImage({ url, coordinates: coords });
+      m.setLayoutProperty("ortho-layer", "visibility", this.layers.ortho ? "visible" : "none");
+    } else {
+      m.setLayoutProperty("ortho-tiles-layer", "visibility", "none");
+      m.setLayoutProperty("ortho-layer", "visibility", "none");
+    }
+
+    // 2. DEM raster overlay
+    this._buildDemDataUrl();
+
+    // 3. Contours
+    this.setContoursGeoJSON(this.contoursGeoJSON);
+
+    // 4. Road
+    this._syncRoad();
+
+    // 5. Fit map bounds cleanly to survey
+    this.fitToSite();
+  }
+
+  _buildDemDataUrl() {
+    if (!this.survey?.dem || !this.isReady) return;
+    const dem = this.survey.dem;
+    const { width, height, data, minZ, maxZ, noData, cellSizeX, cellSizeY } = dem;
+    const c = document.createElement("canvas");
+    c.width = width;
+    c.height = height;
+    const g = c.getContext("2d");
+    const img = g.createImageData(width, height);
+    const px = img.data;
+    const span = Math.max(0.1, maxZ - minZ);
+    const valid = (v) => Number.isFinite(v) && (noData === null || v !== noData);
+
+    for (let r = 0; r < height; r++) {
+      for (let col = 0; col < width; col++) {
+        const idx = r * width + col;
+        const z = data[idx];
+        const p = idx * 4;
+        if (!valid(z)) { px[p + 3] = 0; continue; }
+        const zR = col + 1 < width && valid(data[idx + 1]) ? data[idx + 1] : z;
+        const zD = r + 1 < height && valid(data[idx + width]) ? data[idx + width] : z;
+        const dzdx = (zR - z) / cellSizeX;
+        const dzdy = (z - zD) / cellSizeY;
+        const hill = 0.78 + Math.max(-0.3, Math.min(0.3, (-dzdx * 0.5 + dzdy * 0.5) * 0.65));
+        const t = Math.max(0, Math.min(1, (z - minZ) / span));
+        const R = Math.min(255, (30 + t * 210) * hill);
+        const G = Math.min(255, (85 + (1 - Math.abs(t - 0.5)) * 145) * hill);
+        const B = Math.min(255, (215 - t * 170) * hill);
+        px[p] = R; px[p + 1] = G; px[p + 2] = B; px[p + 3] = 225;
       }
+    }
+    g.putImageData(img, 0, 0);
+    const coords = this._boundsToCorners(dem.bounds);
+    this.map.getSource("dem-img").updateImage({ url: c.toDataURL("image/png"), coordinates: coords });
+  }
 
-      if (this.isPanning && this.panStart) {
-        const dx = (sp.x - this.panStart.sx) / this.cam.pxPerMeter;
-        const dy = (sp.y - this.panStart.sy) / this.cam.pxPerMeter;
-        this.cam.cx = this.panStart.cx - dx;
-        this.cam.cy = this.panStart.cy + dy;
-        this.render();
-        return;
-      }
+  setContoursGeoJSON(gj) {
+    this.contoursGeoJSON = gj;
+    if (!this.isReady) return;
+    this.map.getSource("contours-src").setData(gj || this._emptyFC());
+  }
 
-      if (this.draggingCad && this.cadOverlay) {
-        this.cadOverlay.placement.offsetX = this.draggingCad.origX + (wp.x - this.draggingCad.startWorld.x);
-        this.cadOverlay.placement.offsetY = this.draggingCad.origY + (wp.y - this.draggingCad.startWorld.y);
-        this.cb.onCadMoved?.(this.cadOverlay.placement);
-        this.render();
-        return;
-      }
+  _syncRoad() {
+    if (!this.isReady || !this.survey) return;
+    const segments = this.survey.roadSegments?.length
+      ? this.survey.roadSegments
+      : this.survey.roadLine?.length >= 2
+      ? [this.survey.roadLine]
+      : [];
 
-      if (this.tool === "rect" && this.rectStart) {
-        this.rectEnd = wp;
-        this.render();
-        return;
-      }
+    const lineFeatures = segments.map((seg) => ({
+      type: "Feature",
+      geometry: { type: "LineString", coordinates: seg.map((p) => this.toLngLat(p)) }
+    }));
+    this.map.getSource("road-src").setData({ type: "FeatureCollection", features: lineFeatures });
 
-      if (this.tool === "inspect") {
-        const vIdx = findVertexNear(sp.x, sp.y);
-        if (vIdx !== this.hoverVertexIdx) {
-          this.hoverVertexIdx = vIdx;
-          this.container.style.cursor = vIdx >= 0 ? "move" : "grab";
-          this.render();
-        }
+    const ptFeatures = [];
+    for (const seg of segments) {
+      const step = Math.max(1, Math.floor(seg.length / 6));
+      for (let i = 0; i < seg.length; i += step) {
+        const p = seg[i];
+        ptFeatures.push({
+          type: "Feature",
+          properties: { label: `RD ${p.rl.toFixed(2)}m` },
+          geometry: { type: "Point", coordinates: this.toLngLat(p) }
+        });
       }
+    }
+    this.map.getSource("road-pts-src").setData({ type: "FeatureCollection", features: ptFeatures });
+  }
 
-      if (this.draftPolygon.length > 0 || this.draftSectionStart || this.measurePts.length > 0) {
-        this.render();
-      }
+  fitToSite() {
+    if (!this.survey || !this.isReady) return;
+    const b = this.survey.dem.bounds;
+    const sw = this.toLngLat({ x: b.minX, y: b.minY });
+    const ne = this.toLngLat({ x: b.maxX, y: b.maxY });
+    this.map.fitBounds([sw, ne], { padding: 36, duration: 400 });
+  }
 
-      this.cb.onHover?.(wp);
-    });
-
-    window.addEventListener("mouseup", () => {
-      if (this.draggingVertexIdx >= 0) {
-        this.draggingVertexIdx = -1;
-        this.rebuildHeatmap();
-        this.cb.onPolygonChanged?.(this.polygon);
-      }
-      if (this.draggingCad) {
-        this.draggingCad = null;
-        this.container.style.cursor = this.tool === "inspect" ? "grab" : "crosshair";
-      }
-      if (this.isPanning) {
-        this.isPanning = false;
-        this.panStart = null;
-        this.container.style.cursor = this.tool === "inspect" ? "grab" : "crosshair";
-      }
-      if (this.tool === "rect" && this.rectStart && this.rectEnd) {
-        const x0 = Math.min(this.rectStart.x, this.rectEnd.x);
-        const x1 = Math.max(this.rectStart.x, this.rectEnd.x);
-        const y0 = Math.min(this.rectStart.y, this.rectEnd.y);
-        const y1 = Math.max(this.rectStart.y, this.rectEnd.y);
-        if ((x1 - x0) > 1 && (y1 - y0) > 1) {
-          this.polygon = [
-            { x: x0, y: y0 },
-            { x: x1, y: y0 },
-            { x: x1, y: y1 },
-            { x: x0, y: y1 }
-          ];
-          this.rebuildHeatmap();
-          this.cb.onPolygonChanged?.(this.polygon);
-        }
-        this.rectStart = null;
-        this.rectEnd = null;
-        this.render();
-      }
-    });
-
-    this.canvas.addEventListener("wheel", (e) => {
-      e.preventDefault();
-      const sp = getPos(e);
-      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-      this.zoomBy(factor, sp);
-    }, { passive: false });
-
-    window.addEventListener("resize", () => this.resize());
+  setTool(tool) {
+    this.tool = tool;
+    this.draftPolygon = [];
+    this.draftSectionStart = null;
+    if (this.isReady) this.map.getSource("draft-src").setData(this._emptyFC());
+    this.map.getCanvas().style.cursor = tool === "inspect" ? "" : "crosshair";
+    if (tool === "polygon") this.map.doubleClickZoom.disable();
+    else this.map.doubleClickZoom.enable();
   }
 
   finishDraftPolygon() {
     if (this.draftPolygon.length >= 3) {
-      this.polygon = this.draftPolygon.map((p) => ({ ...p }));
+      this.setPolygon(this.draftPolygon);
       this.draftPolygon = [];
-      this.rebuildHeatmap();
+      this.map.getSource("draft-src").setData(this._emptyFC());
       this.cb.onPolygonChanged?.(this.polygon);
       this.cb.onDraftPolygonChange?.(0);
-      this.render();
     }
   }
 
   undoDraftVertex() {
     if (this.draftPolygon.length > 0) {
       this.draftPolygon.pop();
+      this._updateDraftLine();
       this.cb.onDraftPolygonChange?.(this.draftPolygon.length);
-      this.render();
     }
   }
 
   cancelDraft() {
     this.draftPolygon = [];
+    if (this.isReady) this.map.getSource("draft-src").setData(this._emptyFC());
     this.cb.onDraftPolygonChange?.(0);
-    this.render();
   }
 
-  _drawRasterBounds(img, bounds, alpha) {
-    if (!img || !bounds) return;
-    const tl = this.worldToScreen(bounds.minX, bounds.maxY);
-    const br = this.worldToScreen(bounds.maxX, bounds.minY);
-    this.ctx.save();
-    this.ctx.globalAlpha = alpha;
-    this.ctx.drawImage(img, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
-    this.ctx.restore();
+  _updateDraftLine(hoverPt = null) {
+    if (!this.isReady) return;
+    const pts = [...this.draftPolygon];
+    if (hoverPt) pts.push(hoverPt);
+    if (pts.length < 2) {
+      this.map.getSource("draft-src").setData(this._emptyFC());
+      return;
+    }
+    this.map.getSource("draft-src").setData({
+      type: "FeatureCollection",
+      features: [{
+        type: "Feature",
+        geometry: { type: "LineString", coordinates: pts.map((p) => this.toLngLat(p)) }
+      }]
+    });
   }
 
-  _drawGrid() {
-    const cw = this.canvas.clientWidth;
-    const ch = this.canvas.clientHeight;
-    const tl = this.screenToWorld(0, 0);
-    const br = this.screenToWorld(cw, ch);
+  setPolygon(poly) {
+    this.polygon = poly ? poly.map((p) => ({ ...p })) : [];
+    this._syncPolygonLayer();
+    this.rebuildHeatmap();
+  }
 
-    const targetPx = 90;
-    const rawStep = targetPx / this.cam.pxPerMeter;
-    const pow = Math.pow(10, Math.floor(Math.log10(rawStep)));
-    const norm = rawStep / pow;
-    const step = (norm < 2 ? 1 : norm < 5 ? 2 : 5) * pow;
+  _syncPolygonLayer() {
+    if (!this.isReady) return;
+    for (const mk of this.vertexMarkers) mk.remove();
+    this.vertexMarkers = [];
 
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
-    ctx.lineWidth = 1;
-    ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
-    ctx.font = "10px JetBrains Mono, monospace";
-
-    const xStart = Math.floor(tl.x / step) * step;
-    for (let x = xStart; x <= br.x; x += step) {
-      const s = this.worldToScreen(x, 0);
-      ctx.beginPath();
-      ctx.moveTo(s.x, 0);
-      ctx.lineTo(s.x, ch);
-      ctx.stroke();
-      ctx.fillText(`${Math.round(x)}m`, s.x + 3, 12);
+    if (!this.polygon || this.polygon.length < 3) {
+      this.map.getSource("poly-src").setData(this._emptyFC());
+      return;
     }
 
-    const yStart = Math.floor(br.y / step) * step;
-    for (let y = yStart; y <= tl.y; y += step) {
-      const s = this.worldToScreen(0, y);
-      ctx.beginPath();
-      ctx.moveTo(0, s.y);
-      ctx.lineTo(cw, s.y);
-      ctx.stroke();
-      ctx.fillText(`${Math.round(y)}m`, 4, s.y - 3);
-    }
-    ctx.restore();
-  }
+    const coords = this.polygon.map((p) => this.toLngLat(p));
+    coords.push(coords[0]);
+    this.map.getSource("poly-src").setData({
+      type: "FeatureCollection",
+      features: [{ type: "Feature", geometry: { type: "Polygon", coordinates: [coords] } }]
+    });
 
-  _drawContours() {
-    if (!this.layers.contours || !this.contours || this.contours.length === 0) return;
-    const ctx = this.ctx;
-    ctx.save();
-
-    for (const grp of this.contours) {
-      const segs = grp.segments;
-      if (!segs || segs.length === 0) continue;
-
-      ctx.beginPath();
-      for (let i = 0; i < segs.length; i += 4) {
-        const p1 = this.worldToScreen(segs[i], segs[i + 1]);
-        const p2 = this.worldToScreen(segs[i + 2], segs[i + 3]);
-        ctx.moveTo(p1.x, p1.y);
-        ctx.lineTo(p2.x, p2.y);
-      }
-      ctx.strokeStyle = grp.isMajor ? "rgba(251, 191, 36, 0.72)" : "rgba(251, 191, 36, 0.28)";
-      ctx.lineWidth = grp.isMajor ? 1.4 : 0.75;
-      ctx.stroke();
-
-      // Label major contours sparingly
-      if (this.layers.contourLabels && grp.isMajor && segs.length >= 24) {
-        const sampleIdx = Math.floor(segs.length / 8) * 4;
-        const p1 = this.worldToScreen(segs[sampleIdx], segs[sampleIdx + 1]);
-        const p2 = this.worldToScreen(segs[sampleIdx + 2], segs[sampleIdx + 3]);
-        const mx = (p1.x + p2.x) * 0.5;
-        const my = (p1.y + p2.y) * 0.5;
-        const label = `${grp.level.toFixed(1)}m`;
-        ctx.font = "600 10px JetBrains Mono, monospace";
-        const tw = ctx.measureText(label).width;
-        ctx.fillStyle = "rgba(11, 17, 26, 0.78)";
-        ctx.fillRect(mx - tw / 2 - 3, my - 7, tw + 6, 13);
-        ctx.fillStyle = "#fde68a";
-        ctx.fillText(label, mx - tw / 2, my + 3);
-      }
-    }
-    ctx.restore();
-  }
-
-  _drawRoad() {
-    if (!this.layers.road || !this.survey) return;
-    const segments = this.survey.roadSegments?.length
-      ? this.survey.roadSegments
-      : this.survey.roadLine?.length >= 2
-      ? [this.survey.roadLine]
-      : [];
-    if (segments.length === 0) return;
-
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.font = "600 10px JetBrains Mono, monospace";
-
-    for (const road of segments) {
-      if (road.length < 2) continue;
-      ctx.beginPath();
-      road.forEach((pt, idx) => {
-        const s = this.worldToScreen(pt.x, pt.y);
-        if (idx === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
-      });
-      ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = 2.4;
-      ctx.setLineDash([8, 5]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Draw RL markers spaced at least 75px apart on screen
-      let lastLabelPt = null;
-      for (let i = 0; i < road.length; i++) {
-        const pt = road[i];
-        const s = this.worldToScreen(pt.x, pt.y);
-        if (lastLabelPt && Math.hypot(s.x - lastLabelPt.x, s.y - lastLabelPt.y) < 75 && i !== road.length - 1) {
-          continue;
-        }
-        lastLabelPt = s;
-        ctx.fillStyle = "#f59e0b";
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 3.5, 0, Math.PI * 2);
-        ctx.fill();
-
-        const lbl = `RD ${pt.rl.toFixed(2)}m`;
-        const tw = ctx.measureText(lbl).width;
-        ctx.fillStyle = "rgba(15, 23, 36, 0.85)";
-        ctx.fillRect(s.x + 6, s.y - 8, tw + 6, 14);
-        ctx.fillStyle = "#fcd34d";
-        ctx.fillText(lbl, s.x + 9, s.y + 2);
-      }
-    }
-    ctx.restore();
-  }
-
-  _drawPolygon() {
-    const ctx = this.ctx;
-    if (this.polygon && this.polygon.length >= 3) {
-      ctx.save();
-      ctx.beginPath();
+    // Add draggable vertex handles only when polygon has <= 20 vertices so 49-pt boundary stays crisp
+    if (this.polygon.length <= 20) {
       this.polygon.forEach((p, idx) => {
-        const s = this.worldToScreen(p.x, p.y);
-        if (idx === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
+        const el = document.createElement("div");
+        el.className = "map-vertex-handle";
+        const mk = new window.maplibregl.Marker({ element: el, draggable: true })
+          .setLngLat(this.toLngLat(p))
+          .addTo(this.map);
+        mk.on("drag", () => {
+          this.polygon[idx] = this.toWorld(mk.getLngLat());
+          this._syncPolygonGeometryOnly();
+          this.rebuildHeatmap();
+          this.cb.onPolygonChanged?.(this.polygon);
+        });
+        this.vertexMarkers.push(mk);
       });
-      ctx.closePath();
-
-      if (!this.layers.heatmap) {
-        ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-        ctx.fill();
-      }
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 2.4;
-      ctx.stroke();
-
-      // Edge dimensions
-      ctx.font = "600 10px JetBrains Mono, monospace";
-      for (let i = 0; i < this.polygon.length; i++) {
-        const a = this.polygon[i];
-        const b = this.polygon[(i + 1) % this.polygon.length];
-        const dist = Math.hypot(b.x - a.x, b.y - a.y);
-        const sa = this.worldToScreen(a.x, a.y);
-        const sb = this.worldToScreen(b.x, b.y);
-        if (Math.hypot(sb.x - sa.x, sb.y - sa.y) > 48) {
-          const mx = (sa.x + sb.x) / 2;
-          const my = (sa.y + sb.y) / 2;
-          const txt = `${dist.toFixed(1)}m`;
-          const tw = ctx.measureText(txt).width;
-          ctx.fillStyle = "rgba(11, 17, 26, 0.82)";
-          ctx.fillRect(mx - tw / 2 - 3, my - 7, tw + 6, 13);
-          ctx.fillStyle = "#bae6fd";
-          ctx.fillText(txt, mx - tw / 2, my + 3);
-        }
-      }
-
-      // Corner vertices
-      const rNorm = this.polygon.length > 20 ? 3.5 : 5;
-      for (let i = 0; i < this.polygon.length; i++) {
-        const s = this.worldToScreen(this.polygon[i].x, this.polygon[i].y);
-        const isHover = i === this.hoverVertexIdx;
-        ctx.fillStyle = isHover ? "#fde047" : "#38bdf8";
-        ctx.strokeStyle = "#0b111a";
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, isHover ? 6.5 : rNorm, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // Draft polygon
-    if (this.draftPolygon.length > 0) {
-      ctx.save();
-      ctx.beginPath();
-      this.draftPolygon.forEach((p, i) => {
-        const s = this.worldToScreen(p.x, p.y);
-        if (i === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
-      });
-      if (this.mouseWorld) {
-        const ms = this.worldToScreen(this.mouseWorld.x, this.mouseWorld.y);
-        ctx.lineTo(ms.x, ms.y);
-      }
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([6, 4]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      for (const p of this.draftPolygon) {
-        const s = this.worldToScreen(p.x, p.y);
-        ctx.fillStyle = "#fff";
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-
-    // Draft rectangle
-    if (this.rectStart && this.rectEnd) {
-      const s0 = this.worldToScreen(this.rectStart.x, this.rectStart.y);
-      const s1 = this.worldToScreen(this.rectEnd.x, this.rectEnd.y);
-      ctx.save();
-      ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 2;
-      ctx.fillRect(Math.min(s0.x, s1.x), Math.min(s0.y, s1.y), Math.abs(s1.x - s0.x), Math.abs(s1.y - s0.y));
-      ctx.strokeRect(Math.min(s0.x, s1.x), Math.min(s0.y, s1.y), Math.abs(s1.x - s0.x), Math.abs(s1.y - s0.y));
-      ctx.restore();
     }
   }
 
-  _drawSectionAndMeasure() {
-    const ctx = this.ctx;
-    if (this.sectionLine && this.sectionLine.length === 2) {
-      const a = this.worldToScreen(this.sectionLine[0].x, this.sectionLine[0].y);
-      const b = this.worldToScreen(this.sectionLine[1].x, this.sectionLine[1].y);
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = "#ec4899";
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-
-      for (const [pt, lbl] of [[a, "A"], [b, "B"]]) {
-        ctx.fillStyle = "#ec4899";
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = "#fff";
-        ctx.font = "700 10px Inter, sans-serif";
-        ctx.fillText(lbl, pt.x - 3.5, pt.y + 3.5);
-      }
-      ctx.restore();
-    }
-
-    if (this.draftSectionStart && this.mouseWorld) {
-      const a = this.worldToScreen(this.draftSectionStart.x, this.draftSectionStart.y);
-      const b = this.worldToScreen(this.mouseWorld.x, this.mouseWorld.y);
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = "#ec4899";
-      ctx.setLineDash([5, 4]);
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    if (this.measurePts.length > 0) {
-      ctx.save();
-      const pts = [...this.measurePts];
-      if (this.tool === "measure" && this.mouseWorld) pts.push(this.mouseWorld);
-      ctx.beginPath();
-      pts.forEach((p, i) => {
-        const s = this.worldToScreen(p.x, p.y);
-        if (i === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
-      });
-      ctx.strokeStyle = "#22d3ee";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      let total = 0;
-      ctx.font = "600 11px JetBrains Mono, monospace";
-      for (let i = 0; i < pts.length; i++) {
-        const s = this.worldToScreen(pts[i].x, pts[i].y);
-        ctx.fillStyle = "#22d3ee";
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 4, 0, Math.PI * 2);
-        ctx.fill();
-        if (i > 0) {
-          const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
-          total += d;
-          const prev = this.worldToScreen(pts[i - 1].x, pts[i - 1].y);
-          const mx = (s.x + prev.x) / 2;
-          const my = (s.y + prev.y) / 2;
-          const label = `${d.toFixed(2)}m (Σ ${total.toFixed(2)}m)`;
-          const tw = ctx.measureText(label).width;
-          ctx.fillStyle = "rgba(11, 17, 26, 0.88)";
-          ctx.fillRect(mx - tw / 2 - 4, my - 10, tw + 8, 16);
-          ctx.fillStyle = "#67e8f9";
-          ctx.fillText(label, mx - tw / 2, my + 2);
-        }
-      }
-      ctx.restore();
-    }
+  _syncPolygonGeometryOnly() {
+    if (!this.isReady || this.polygon.length < 3) return;
+    const coords = this.polygon.map((p) => this.toLngLat(p));
+    coords.push(coords[0]);
+    this.map.getSource("poly-src").setData({
+      type: "FeatureCollection",
+      features: [{ type: "Feature", geometry: { type: "Polygon", coordinates: [coords] } }]
+    });
   }
 
-  setCadOverlay(cadOverlay) {
-    this.cadOverlay = cadOverlay;
-    this.render();
+  setSectionLine(line) {
+    this.sectionLine = line ? line.map((p) => ({ ...p })) : null;
+    this._updateSectionGeoJSON(this.sectionLine);
+  }
+
+  _updateSectionGeoJSON(line) {
+    if (!this.isReady) return;
+    for (const mk of this.sectionMarkers) mk.remove();
+    this.sectionMarkers = [];
+    if (!line || line.length < 2) {
+      this.map.getSource("section-src").setData(this._emptyFC());
+      return;
+    }
+    this.map.getSource("section-src").setData({
+      type: "FeatureCollection",
+      features: [{
+        type: "Feature",
+        geometry: { type: "LineString", coordinates: line.map((p) => this.toLngLat(p)) }
+      }]
+    });
+    ["A", "B"].forEach((lbl, i) => {
+      const el = document.createElement("div");
+      el.className = "section-pin";
+      el.textContent = lbl;
+      this.sectionMarkers.push(new window.maplibregl.Marker({ element: el }).setLngLat(this.toLngLat(line[i])).addTo(this.map));
+    });
+  }
+
+  setDatum(datum) {
+    this.datum = datum;
+    this.rebuildHeatmap();
+  }
+
+  rebuildHeatmap() {
+    if (!this.isReady) return;
+    if (!this.survey || !this.datum || !this.polygon || this.polygon.length < 3) {
+      this.map.setLayoutProperty("heatmap-layer", "visibility", "none");
+      return;
+    }
+    this.map.setLayoutProperty("heatmap-layer", "visibility", this.layers.heatmap ? "visible" : "none");
+    if (!this.layers.heatmap) return;
+
+    const dem = this.survey.dem;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of this.polygon) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    minX = Math.max(dem.bounds.minX, minX);
+    maxX = Math.min(dem.bounds.maxX, maxX);
+    minY = Math.max(dem.bounds.minY, minY);
+    maxY = Math.min(dem.bounds.maxY, maxY);
+    if (maxX <= minX || maxY <= minY) return;
+
+    const w = 180;
+    const h = 180;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const g = c.getContext("2d");
+    const img = g.createImageData(w, h);
+    const px = img.data;
+    const roadRef = this.survey.roadSegments || this.survey.roadLine;
+
+    for (let r = 0; r < h; r++) {
+      const y = maxY - ((r + 0.5) / h) * (maxY - minY);
+      for (let col = 0; col < w; col++) {
+        const x = minX + ((col + 0.5) / w) * (maxX - minX);
+        const p = (r * w + col) * 4;
+        if (!pointInPolygon(x, y, this.polygon)) { px[p + 3] = 0; continue; }
+        const gz = sampleDEM(dem, x, y);
+        if (gz === null) { px[p + 3] = 0; continue; }
+        const tz = evaluateTargetRL(x, y, this.datum, roadRef);
+        const diff = tz - gz;
+        let R, G, B;
+        if (Math.abs(diff) <= 0.05) { R = 34; G = 197; B = 94; }
+        else if (diff > 0) {
+          const t = Math.min(1, diff / 3.5);
+          R = 56 * (1 - t) + 29 * t; G = 189 * (1 - t) + 78 * t; B = 248 * (1 - t) + 216 * t;
+        } else {
+          const t = Math.min(1, (-diff) / 1.5);
+          R = 249 * (1 - t) + 239 * t; G = 115 * (1 - t) + 68 * t; B = 22 * (1 - t) + 68 * t;
+        }
+        px[p] = R; px[p + 1] = G; px[p + 2] = B; px[p + 3] = 215;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    this.map.getSource("heatmap-img").updateImage({
+      url: c.toDataURL("image/png"),
+      coordinates: this._boundsToCorners({ minX, maxX, minY, maxY })
+    });
   }
 
   setKmlOverlay(kmlOverlay) {
     this.kmlOverlay = kmlOverlay;
-    this.render();
+    if (!this.isReady) return;
+    if (!kmlOverlay) {
+      this.map.getSource("kml-src").setData(this._emptyFC());
+      return;
+    }
+    const feats = [];
+    for (const poly of kmlOverlay.polygons || []) {
+      const ring = poly.pts.map((p) => this.toLngLat(p));
+      ring.push(ring[0]);
+      feats.push({ type: "Feature", properties: { name: poly.name }, geometry: { type: "Polygon", coordinates: [ring] } });
+    }
+    for (const line of kmlOverlay.lines || []) {
+      feats.push({ type: "Feature", geometry: { type: "LineString", coordinates: line.pts.map((p) => this.toLngLat(p)) } });
+    }
+    this.map.getSource("kml-src").setData({ type: "FeatureCollection", features: feats });
   }
 
-  _drawCadOverlay() {
-    if (!this.layers.cad || !this.cadOverlay) return;
-    const { kind, placement } = this.cadOverlay;
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.globalAlpha = placement.opacity ?? 0.9;
-
-    if (kind === "image" && this.cadOverlay.image) {
-      const b = this.cadOverlay.bounds;
-      const cx = (b.minX + b.maxX) * 0.5 + placement.offsetX;
-      const cy = (b.minY + b.maxY) * 0.5 + placement.offsetY;
-      const w = (b.maxX - b.minX) * placement.scale * this.cam.pxPerMeter;
-      const h = (b.maxY - b.minY) * placement.scale * this.cam.pxPerMeter;
-      const sc = this.worldToScreen(cx, cy);
-      ctx.translate(sc.x, sc.y);
-      ctx.rotate((-placement.rotationDeg * Math.PI) / 180);
-      ctx.drawImage(this.cadOverlay.image, -w / 2, -h / 2, w, h);
-      ctx.restore();
+  setCadOverlay(cadOverlay) {
+    this.cadOverlay = cadOverlay;
+    if (!this.isReady) return;
+    if (!cadOverlay || !cadOverlay.dxfData) {
+      this.map.getSource("cad-src").setData(this._emptyFC());
       return;
     }
-
-    const dxf = this.cadOverlay.dxfData;
-    if (!dxf) {
-      ctx.restore();
-      return;
-    }
+    const dxf = cadOverlay.dxfData;
     const cb = dxf.bounds;
-    const toSc = (pt) => {
-      const wpt = transformCadPoint(pt, cb, placement);
-      return this.worldToScreen(wpt.x, wpt.y);
-    };
+    const pl = cadOverlay.placement;
+    const feats = [];
+    const toLL = (p) => this.toLngLat(transformCadPoint(p, cb, pl));
 
     for (const ent of dxf.entities) {
-      const layerCfg = dxf.layers[ent.layer];
-      if (layerCfg && layerCfg.visible === false) continue;
-      ctx.strokeStyle = ent.color || "#38bdf8";
-      ctx.fillStyle = ent.color || "#38bdf8";
-      ctx.lineWidth = 1.5;
-
       if (ent.type === "LINE") {
-        const s1 = toSc({ x: ent.x1, y: ent.y1 });
-        const s2 = toSc({ x: ent.x2, y: ent.y2 });
-        ctx.beginPath();
-        ctx.moveTo(s1.x, s1.y);
-        ctx.lineTo(s2.x, s2.y);
-        ctx.stroke();
-      } else if (ent.type === "LWPOLYLINE") {
-        if (ent.pts.length < 2) continue;
-        ctx.beginPath();
-        ent.pts.forEach((p, idx) => {
-          const s = toSc(p);
-          if (idx === 0) ctx.moveTo(s.x, s.y);
-          else ctx.lineTo(s.x, s.y);
-        });
-        if (ent.closed) ctx.closePath();
-        ctx.stroke();
-      } else if (ent.type === "CIRCLE" || ent.type === "ARC") {
-        const c = toSc({ x: ent.cx, y: ent.cy });
-        const rPx = ent.r * placement.scale * this.cam.pxPerMeter;
-        const rot = (-placement.rotationDeg * Math.PI) / 180;
-        ctx.beginPath();
-        if (ent.type === "CIRCLE") {
-          ctx.arc(c.x, c.y, rPx, 0, Math.PI * 2);
-        } else {
-          ctx.arc(c.x, c.y, rPx, -(ent.a1 ?? Math.PI) + rot, -(ent.a0 ?? 0) + rot);
-        }
-        ctx.stroke();
-      } else if ((ent.type === "TEXT" || ent.type === "MTEXT") && ent.text) {
-        const s = toSc({ x: ent.x, y: ent.y });
-        const fontSize = Math.max(9, Math.min(18, (ent.h || 2.5) * placement.scale * this.cam.pxPerMeter * 0.85));
-        ctx.font = `600 ${fontSize.toFixed(0)}px JetBrains Mono, monospace`;
-        ctx.fillText(ent.text, s.x, s.y);
-      } else if (ent.type === "POINT") {
-        const s = toSc({ x: ent.x, y: ent.y });
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 3, 0, Math.PI * 2);
-        ctx.fill();
+        feats.push({ type: "Feature", properties: { color: ent.color }, geometry: { type: "LineString", coordinates: [toLL({ x: ent.x1, y: ent.y1 }), toLL({ x: ent.x2, y: ent.y2 })] } });
+      } else if (ent.type === "LWPOLYLINE" && ent.pts.length >= 2) {
+        const coords = ent.pts.map(toLL);
+        if (ent.closed) coords.push(coords[0]);
+        feats.push({ type: "Feature", properties: { color: ent.color }, geometry: { type: "LineString", coordinates: coords } });
       }
     }
-    ctx.restore();
+    this.map.getSource("cad-src").setData({ type: "FeatureCollection", features: feats });
   }
 
-  _drawKmlOverlay() {
-    if (!this.layers.kml || !this.kmlOverlay) return;
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.font = "600 11px Inter, sans-serif";
+  updateLayerVisibility() {
+    if (!this.isReady) return;
+    const m = this.map;
+    const vis = (b) => (b ? "visible" : "none");
+    m.setLayoutProperty("sat-base", "visibility", vis(this.layers.satellite));
+    m.setLayoutProperty("sat-roads", "visibility", vis(this.layers.satellite));
+    m.setLayoutProperty("sat-labels", "visibility", vis(this.layers.satellite));
 
-    for (const poly of this.kmlOverlay.polygons || []) {
-      if (poly.pts.length < 3) continue;
-      ctx.beginPath();
-      let sxSum = 0, sySum = 0;
-      poly.pts.forEach((p, idx) => {
-        const s = this.worldToScreen(p.x, p.y);
-        sxSum += s.x;
-        sySum += s.y;
-        if (idx === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
-      });
-      ctx.closePath();
-      ctx.fillStyle = "rgba(168, 85, 247, 0.14)";
-      ctx.fill();
-      ctx.strokeStyle = "#c084fc";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([7, 4]);
-      ctx.stroke();
-      ctx.setLineDash([]);
+    const hasTileOrtho = !!this.survey?.ortho?.tilesUrl;
+    const hasImgOrtho = !hasTileOrtho && !!this.survey?.ortho;
+    m.setLayoutProperty("ortho-tiles-layer", "visibility", vis(this.layers.ortho && hasTileOrtho));
+    m.setPaintProperty("ortho-tiles-layer", "raster-opacity", this.layers.orthoOpacity);
+    m.setLayoutProperty("ortho-layer", "visibility", vis(this.layers.ortho && hasImgOrtho));
+    m.setPaintProperty("ortho-layer", "raster-opacity", this.layers.orthoOpacity);
 
-      const cx = sxSum / poly.pts.length;
-      const cy = sySum / poly.pts.length;
-      const tw = ctx.measureText(poly.name).width;
-      ctx.fillStyle = "rgba(15, 23, 36, 0.86)";
-      ctx.fillRect(cx - tw / 2 - 5, cy - 9, tw + 10, 17);
-      ctx.fillStyle = "#e9d5ff";
-      ctx.fillText(poly.name, cx - tw / 2, cy + 3);
-    }
+    m.setLayoutProperty("dem-layer", "visibility", vis(this.layers.dem));
+    m.setPaintProperty("dem-layer", "raster-opacity", this.layers.demOpacity);
 
-    for (const line of this.kmlOverlay.lines || []) {
-      if (line.pts.length < 2) continue;
-      ctx.beginPath();
-      line.pts.forEach((p, idx) => {
-        const s = this.worldToScreen(p.x, p.y);
-        if (idx === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
-      });
-      ctx.strokeStyle = "#c084fc";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    }
-    ctx.restore();
+    m.setLayoutProperty("contours-minor", "visibility", vis(this.layers.contours));
+    m.setLayoutProperty("contours-major", "visibility", vis(this.layers.contours));
+    m.setLayoutProperty("contours-labels", "visibility", vis(this.layers.contours && this.layers.contourLabels));
+
+    m.setLayoutProperty("road-line", "visibility", vis(this.layers.road));
+    m.setLayoutProperty("road-pts-circle", "visibility", vis(this.layers.road));
+    m.setLayoutProperty("road-pts-label", "visibility", vis(this.layers.road));
+
+    m.setLayoutProperty("heatmap-layer", "visibility", vis(this.layers.heatmap && this.polygon?.length >= 3));
+    m.setPaintProperty("heatmap-layer", "raster-opacity", this.layers.heatmapOpacity);
   }
 
-  _updateScaleBar() {
-    const targetPx = 75;
-    const rawMeters = targetPx / this.cam.pxPerMeter;
-    const pow = Math.pow(10, Math.floor(Math.log10(rawMeters)));
-    const norm = rawMeters / pow;
-    const nice = (norm < 1.5 ? 1 : norm < 3.5 ? 2 : norm < 7.5 ? 5 : 10) * pow;
-    const barPx = Math.round(nice * this.cam.pxPerMeter);
-    const bar = document.getElementById("scaleBar");
-    const lbl = document.getElementById("scaleLabel");
-    if (bar && lbl) {
-      bar.style.width = `${barPx}px`;
-      lbl.textContent = nice >= 1 ? `${nice} m` : `${(nice * 100).toFixed(0)} cm`;
-    }
-  }
-
-  render() {
-    const cw = this.canvas.clientWidth;
-    const ch = this.canvas.clientHeight;
-    if (cw === 0 || ch === 0) return;
-
-    this.ctx.clearRect(0, 0, cw, ch);
-    this._drawGrid();
-
-    if (this.survey) {
-      if (this.layers.ortho && this.survey.ortho?.image) {
-        this._drawRasterBounds(this.survey.ortho.image, this.survey.ortho.bounds, this.layers.orthoOpacity);
-      }
-      if (this.layers.dem && this.demCanvas) {
-        this._drawRasterBounds(this.demCanvas, this.survey.dem.bounds, this.layers.demOpacity);
-      }
-      if (this.layers.heatmap && this.heatmapCanvas && this.heatmapBounds) {
-        this._drawRasterBounds(this.heatmapCanvas, this.heatmapBounds, this.layers.heatmapOpacity);
-      }
-      this._drawContours();
-      this._drawRoad();
-    }
-
-    this._drawKmlOverlay();
-    this._drawCadOverlay();
-    this._drawPolygon();
-    this._drawSectionAndMeasure();
-    this._updateScaleBar();
+  getSnapshotCanvas() {
+    return this.map.getCanvas();
   }
 }
